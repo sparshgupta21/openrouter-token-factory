@@ -38,6 +38,11 @@ htmlcov/
 *.db-wal
 *.db-shm
 *.enc
+*.key
+*.pem
+*.secret
+*API*Key*.txt
+*api*key*.txt
 .ortf/
 
 # IDE
