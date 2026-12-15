@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- GitHub Actions CI: offline test suite, Ruff lint and a `docker compose config` check.
+- CI `compose-config` job that validates `docker-compose.yml`.
 - `VERSION` file as the single source of the package version.
 - `requirements.txt` with exact deployment pins used by the Docker image and CI.
 - README hero image and badges.
@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Router-mode tests mock OpenRouter's `/endpoints` API and no longer need network access.
+- CI installs the pinned `requirements.txt` and uses the null keyring backend.
 - The Docker image builds pinned dependency wheels in their own cached layer.
 - `ortf.__version__` and `/health` read the version from package metadata.
 - Development tools use exact version pins.
