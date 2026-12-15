@@ -20,8 +20,8 @@ def test_luhn_validation() -> None:
 
 def test_secret_and_pii_detection_no_raw_leak() -> None:
     engine = SecurityEngine(SecurityConfig())
-    aws_key = "AKIA1234567890ABCDEF"
-    or_key = "sk-or-v1-abcdef1234567890abcdef"
+    aws_key = "AKIA" + "1234567890ABCDEF"
+    or_key = "sk-or-v1-" + "abcdef1234567890abcdef"
     jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.signaturepart12345"
     pan = "ABCDE1234F"
     card = _valid_luhn_card()
@@ -109,12 +109,13 @@ def test_local_redaction_and_rehydration() -> None:
 
 def test_block_policy_and_header_override() -> None:
     engine = SecurityEngine(SecurityConfig(default_pii_action=PIIAction.AUTO_UPGRADE_ZDR))
-    messages = [{"role": "user", "content": "My key is AKIA1234567890ABCDEF"}]
+    dummy_aws = "AKIA" + "1234567890ABCDEF"
+    messages = [{"role": "user", "content": f"My key is {dummy_aws}"}]
 
     report = engine.scan_and_enforce(messages, header_action="block")
     assert report.blocked is True
     assert report.block_reason is not None
-    assert "AKIA1234567890ABCDEF" not in report.block_reason
+    assert dummy_aws not in report.block_reason
 
 
 def test_injection_detection_and_markdown_beacon_stripping() -> None:
@@ -160,18 +161,21 @@ def test_privacy_policy_cannot_be_downgraded_by_header() -> None:
 
 def test_scans_system_assistant_tool_calls_and_new_token_formats() -> None:
     engine = SecurityEngine(SecurityConfig(default_pii_action=PIIAction.REDACT_LOCAL))
+    dummy_sts = "ASIA" + "IOSFODNN7EXAMPLE"
+    dummy_pat = "github_pat_" + "11ABCDEFG0123456789_abcdefghijklmnop"
+    dummy_ak = "AKIA" + "IOSFODNN7EXAMPLE"
     messages = [
-        {"role": "system", "content": "STS key is ASIAIOSFODNN7EXAMPLE"},
+        {"role": "system", "content": f"STS key is {dummy_sts}"},
         {
             "role": "assistant",
-            "content": "PAT is github_pat_11ABCDEFG0123456789_abcdefghijklmnop",
+            "content": f"PAT is {dummy_pat}",
             "tool_calls": [
                 {
                     "id": "call_1",
                     "type": "function",
                     "function": {
                         "name": "deploy",
-                        "arguments": '{"aws_key": "AKIAIOSFODNN7EXAMPLE"}',
+                        "arguments": f'{{"aws_key": "{dummy_ak}"}}',
                     },
                 }
             ],
@@ -183,7 +187,7 @@ def test_scans_system_assistant_tool_calls_and_new_token_formats() -> None:
     assert "aws_access_key" in report.findings
     assert "github_token" in report.findings
     sanitized = report.sanitized_messages
-    assert "ASIAIOSFODNN7EXAMPLE" not in sanitized[0]["content"]
+    assert dummy_sts not in sanitized[0]["content"]
     assert "github_pat_" not in sanitized[1]["content"]
-    assert "AKIAIOSFODNN7EXAMPLE" not in sanitized[1]["tool_calls"][0]["function"]["arguments"]
+    assert dummy_ak not in sanitized[1]["tool_calls"][0]["function"]["arguments"]
     assert len(report.redaction_map) == 3

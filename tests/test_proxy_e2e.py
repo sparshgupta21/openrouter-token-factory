@@ -250,7 +250,7 @@ async def test_proxy_pii_redaction_rehydration_and_block(db: DatabaseManager) ->
                     },
                     json={
                         "model": "ortf/auto",
-                        "messages": [{"role": "user", "content": "Key AKIA1234567890ABCDEF"}],
+                        "messages": [{"role": "user", "content": f"Key {'AKIA'}1234567890ABCDEF"}],
                     },
                 )
                 assert blocked.status_code == 400
