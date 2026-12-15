@@ -100,3 +100,4 @@ Once `ortf serve` is running:
 | **`ortf/paid`** | Consistent paid reliability | Paid `:floor` models only; prefers `>= 98%` 30-min uptime routes, falling back to the best available when none qualify. |
 | **`ortf/secure-zdr`** | Sensitive code/data | Paid ZDR-only (`zdr: true`, `data_collection: "deny"`) + local PII redaction & re-hydration. |
 | **`ortf/fast`** | Latency-critical interactive turns | Sorts upstream providers by `p90 <= 1.2s` latency and `p50 >= 60 tok/s` throughput. |
+| **`ortf/phantomgpu`** | Running a model on your own Colab GPU | $0 ORTF cost for relay requests. See [relay setup and privacy](../README.md#use-your-own-colab-gpu-via-phantomgpu). |

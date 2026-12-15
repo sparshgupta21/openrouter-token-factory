@@ -10,16 +10,17 @@ This document describes what OpenRouter Token Factory (`ortf`) actually does in 
 
 Model selection is deterministic and rule-based (no ML classifier is used):
 
-- **Inputs:** Requested mode (`auto`, `free-only`, `paid`, `secure-zdr`, `fast`), heuristic complexity tier from `IntentProfiler` (`nano`, `light`, `workhorse`, `frontier` based on token count, payload flags like `tools`/`reasoning`, and keyword regexes), live OpenRouter catalog pricing (`:floor` sorting), account/key quota state, SQLite circuit-breaker quarantine state, and `/endpoints` 30-minute uptime telemetry.
+- **Inputs:** Requested mode (`auto`, `free-only`, `paid`, `secure-zdr`, `fast`, `phantomgpu`), heuristic complexity tier from `IntentProfiler` (`nano`, `light`, `workhorse`, `frontier` based on token count, payload flags like `tools`/`reasoning`, and keyword regexes), live OpenRouter catalog pricing (`:floor` sorting), account/key quota state, SQLite circuit-breaker quarantine state, and `/endpoints` 30-minute uptime telemetry.
 - **Transparency:** Each proxied response returns `X-ORTF-Mode`, `X-ORTF-Tier`, `X-ORTF-Model-Selected`, `X-ORTF-Cache`, and `X-ORTF-PII-Action` headers, and routing can be previewed offline with `ortf simulate`.
 - **LLM forwarding:** `ortf` forwards caller prompts and generation parameters (such as `temperature`) to upstream models without overriding `temperature`; `prompt_cache` treats an omitted `temperature` as `0.0` solely to decide cache eligibility.
 
 ## Data Handling & Audit Trail
 
 - **Leaves the machine:** Prompt messages (after optional whitespace compaction, history windowing, beacon stripping, and local redaction if active), routing/provider preferences, and API requests to OpenRouter (`/models`, `/endpoints`, `/key`, `/credits`, `/chat/completions`).
+- When phantomgpu handles a request, prompt messages are sent to the user's Google Colab runtime through the local relay.
 - **Stored locally (`~/.ortf/` by default):**
   - **Request ledger (`request_ledger` in `ortf.db`):** Metadata only—timestamp, `token_id`, mode, tier, `selected_model`, `provider_name`, `cache_hit`, `pii_triggered`, token counts, cost estimates, latency, and `status_code`. No prompt or completion text is stored in the ledger or application logs, and generation hyperparameters (e.g., `temperature`) are not recorded.
-  - **Response cache (`prompt_cache` in `ortf.db`):** On by default; stores the SHA-256 key, `token_id`, mode, tier, `selected_model`, normalized prompt words, full response JSON, and timestamps until expiry (1-hour TTL, `cache.ttl_seconds: 3600`) for eligible non-streaming, low-temperature, non-tool requests without detected sensitive data. Exact matches are scoped to `token + mode + tier + messages` and near-duplicate matches to `token + mode + tier`; disable with `cache.enabled: false` in `~/.ortf/config.yaml`.
+  - **Response cache (`prompt_cache` in `ortf.db`):** Enabled by default across routing modes. Stores the SHA-256 key, `token_id`, mode, tier, `selected_model`, normalized prompt words, full response JSON, and timestamps until expiry (1-hour TTL, `cache.ttl_seconds: 3600`) for eligible non-streaming, low-temperature, non-tool requests without detected sensitive data. Exact matches are scoped to `token + mode + tier + messages` and near-duplicate matches to `token + mode + tier`; disable with `cache.enabled: false` in `~/.ortf/config.yaml`.
   - **Vault & tokens:** The master OpenRouter key is stored in the OS keyring or in a versioned (v2) PBKDF2-HMAC-SHA256 (480,000 iterations, fresh 16-byte salt, 32-byte key) + AES-256-GCM (fresh 12-byte nonce) file vault at `~/.ortf/vault.enc` (legacy v1 Fernet vaults are still readable). Scoped `ortf_local_...` client tokens are stored in `client_tokens` as salted SHA-256 hashes.
 
 ## PII, Secret & Injection Scanning Limits

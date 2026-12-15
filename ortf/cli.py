@@ -32,11 +32,12 @@ from ortf.config import (
     get_ortf_home,
     load_config,
     load_providers_config,
+    resolve_phantomgpu_config,
     save_user_config,
 )
 from ortf.db import DatabaseManager
 from ortf.health import FreeRPMPacer
-from ortf.models import KeyQuotaState, PIIAction, RoutingMode
+from ortf.models import KeyQuotaState, ORTFError, PIIAction, RoutingMode
 from ortf.profiler import IntentProfiler
 from ortf.router import RoutingEngine
 from ortf.security import SecurityEngine
@@ -456,6 +457,11 @@ def simulate(
         config=cfg,
         catalog=catalog,
         pacer=FreeRPMPacer(cfg.routing.free_rpm_limit),
+        providers_config=(
+            resolve_phantomgpu_config(load_providers_config())
+            if mode == RoutingMode.PHANTOMGPU
+            else None
+        ),
     )
 
     async def _route_offline():
@@ -474,7 +480,11 @@ def simulate(
         finally:
             await catalog.close()
 
-    decision = asyncio.run(_route_offline())
+    try:
+        decision = asyncio.run(_route_offline())
+    except ORTFError as exc:
+        console.print(exc.message, markup=False)
+        raise typer.Exit(1) from exc
 
     table = Table(title="ORTF Offline Route Simulation")
     table.add_column("Field", style="cyan")

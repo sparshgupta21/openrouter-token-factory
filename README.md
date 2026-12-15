@@ -112,6 +112,32 @@ Use these virtual model IDs (exposed on `GET /v1/models`) or pass the `X-ORTF-Mo
 | `ortf/paid` | Excludes `:free` models and routes to paid models with `:floor` price sorting, preferring `>= 98%` 30-minute uptime routes and falling back to the best available when none qualify. |
 | `ortf/secure-zdr` | Paid models only with `zdr: true`, `data_collection: "deny"`, and mandatory local PII redaction/re-hydration. |
 | `ortf/fast` | Injects latency/throughput SLA sorting (`p90 <= 1.2s`, `p50 >= 60 tok/s`). |
+| `ortf/phantomgpu` | Uses your enabled phantomgpu relay to run a model on your Colab GPU at $0 ORTF cost. |
+
+### Use your own Colab GPU via phantomgpu
+
+Install the relay and start it with the model you want to serve.
+
+```bash
+pip install phantomgpu
+phantomgpu serve MODEL --gpu T4
+```
+
+Enable the provider in `~/.ortf/providers.yaml` (or `$ORTF_HOME/providers.yaml`).
+
+```yaml
+providers:
+  phantomgpu:
+    enabled: true
+```
+
+ORTF resolves each relay setting at startup. The provider's `base_url`, `api_key`, and `default_model` take precedence over `PHANTOMGPU_BASE_URL`, `PHANTOMGPU_API_KEY`, and `PHANTOMGPU_MODEL`. For any remaining settings it reads the latest relay from `~/.config/phantomgpu/endpoints.json`. Set `PHANTOMGPU_HOME` if the relay uses a different directory. Restart ORTF when the relay URL, model, or key changes.
+
+Run `ortf serve` and send requests to `http://127.0.0.1:8787/v1` with model `ortf/phantomgpu` and an ORTF client token allowed to use `phantomgpu`. You can create one with `ortf token create --name colab`.
+
+The relay handles one request at a time, including streams. ORTF waits up to 10 seconds for the relay slot, capped by `server.request_timeout_seconds`, and briefly retries relay-busy responses. Relay requests have $0 cost in the ORTF ledger. When the relay is unavailable, `fallback_to_openrouter: true` allows budgeted fallback if OpenRouter credentials and the required token mode are available.
+
+**Privacy.** Prompts sent through the relay leave your machine for your Google Colab runtime. ZDR-required requests can use the relay only when you explicitly set `is_private_local: true`.
 
 ---
 

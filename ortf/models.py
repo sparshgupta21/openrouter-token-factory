@@ -16,6 +16,7 @@ class RoutingMode(str, Enum):
     PAID = "paid"
     SECURE_ZDR = "secure-zdr"
     FAST = "fast"
+    PHANTOMGPU = "phantomgpu"
 
 
 class ComplexityTier(str, Enum):
