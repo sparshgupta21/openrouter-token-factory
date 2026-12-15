@@ -254,10 +254,12 @@ class DatabaseManager:
             row = await cur.fetchone()
             return float(row["spent"]) if row is not None else 0.0
 
-    async def get_stats_summary(self) -> dict[str, Any]:
+    async def get_stats_summary(self, *, token_id: str | None = None) -> dict[str, Any]:
         """Aggregate lifetime and recent metrics for `/v1/ortf/stats` and `ortf top`."""
+        token_filter = "WHERE l.token_id = ?" if token_id is not None else ""
+        params = (token_id,) if token_id is not None else ()
         async with self.conn.execute(
-            """
+            f"""
             SELECT
                 COUNT(*) AS total_requests,
                 COALESCE(SUM(cache_hit), 0) AS cache_hits,
@@ -268,8 +270,10 @@ class DatabaseManager:
                 COALESCE(SUM(actual_cost_usd), 0.0) AS total_actual_cost_usd,
                 COALESCE(SUM(baseline_flagship_cost_usd), 0.0) AS total_baseline_cost_usd,
                 COALESCE(AVG(latency_ms), 0.0) AS avg_latency_ms
-            FROM request_ledger
-            """
+            FROM request_ledger l
+            {token_filter}
+            """,
+            params,
         ) as cur:
             row = await cur.fetchone()
 
@@ -279,7 +283,7 @@ class DatabaseManager:
         baseline_cost = float(row["total_baseline_cost_usd"]) if row else 0.0
 
         async with self.conn.execute(
-            """
+            f"""
             SELECT
                 l.id, l.timestamp, l.token_id, COALESCE(t.name, l.token_id) AS client_name,
                 l.mode, l.tier, l.selected_model, l.provider_name,
@@ -288,25 +292,15 @@ class DatabaseManager:
                 l.latency_ms, l.status_code
             FROM request_ledger l
             LEFT JOIN client_tokens t ON l.token_id = t.token_id
+            {token_filter}
             ORDER BY l.id DESC
             LIMIT 20
-            """
+            """,
+            params,
         ) as cur:
             recent = [dict(r) for r in await cur.fetchall()]
 
-        now = time.time()
-        async with self.conn.execute(
-            """
-            SELECT route_key, consecutive_failures, last_failure_at, quarantined_until, avg_ttft_ms
-            FROM provider_health
-            WHERE quarantined_until > ?
-            ORDER BY quarantined_until DESC
-            """,
-            (now,),
-        ) as cur:
-            quarantined = [dict(r) for r in await cur.fetchall()]
-
-        return {
+        summary = {
             "total_requests": total_requests,
             "cache_hits": cache_hits,
             "cache_hit_rate": (cache_hits / total_requests) if total_requests > 0 else 0.0,
@@ -319,5 +313,17 @@ class DatabaseManager:
             "total_saved_usd": round(max(0.0, baseline_cost - actual_cost), 6),
             "avg_latency_ms": round(float(row["avg_latency_ms"]) if row else 0.0, 1),
             "recent_requests": recent,
-            "quarantined_routes": quarantined,
         }
+        if token_id is None:
+            async with self.conn.execute(
+                """
+                SELECT route_key, consecutive_failures, last_failure_at,
+                    quarantined_until, avg_ttft_ms
+                FROM provider_health
+                WHERE quarantined_until > ?
+                ORDER BY quarantined_until DESC
+                """,
+                (time.time(),),
+            ) as cur:
+                summary["quarantined_routes"] = [dict(r) for r in await cur.fetchall()]
+        return summary

@@ -1,13 +1,15 @@
 FROM python:3.11-slim AS builder
 
 WORKDIR /build
-RUN pip install --no-cache-dir --upgrade pip build
 
-COPY pyproject.toml README.md LICENSE ./
+COPY requirements.txt ./
+RUN pip wheel --no-cache-dir --wheel-dir /wheels -r requirements.txt
+
+COPY pyproject.toml VERSION README.md LICENSE ./
 COPY config ./config
 COPY ortf ./ortf
 
-RUN pip wheel --no-cache-dir --wheel-dir /wheels .
+RUN pip wheel --no-cache-dir --no-deps --wheel-dir /wheels .
 
 FROM python:3.11-slim AS runtime
 
@@ -17,7 +19,7 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /app
 COPY --from=builder /wheels /wheels
-RUN pip install --no-cache-dir /wheels/*.whl && rm -rf /wheels
+RUN pip install --no-cache-dir --no-index --find-links=/wheels /wheels/*.whl && rm -rf /wheels
 
 COPY config /app/config
 

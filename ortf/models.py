@@ -73,6 +73,7 @@ class ModelInfo(BaseModel):
     context_length: int = 8192
     prompt_price: float = 0.0
     completion_price: float = 0.0
+    has_known_prices: bool = True
     supported_parameters: list[str] = Field(default_factory=list)
     is_free: bool = False
     free_subtier: FreeSubTier | None = None

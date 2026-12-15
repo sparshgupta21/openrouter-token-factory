@@ -12,6 +12,8 @@ jobs:
     strategy:
       matrix:
         python-version: ["3.11", "3.12"]
+    env:
+      PYTHON_KEYRING_BACKEND: keyring.backends.null.Keyring
 
     steps:
       - name: Check out repository (SHA-256)
@@ -28,13 +30,30 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Install dependencies
+      - name: Install pinned dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev]"
+          pip install -r requirements.txt -e ".[dev]"
 
       - name: Run Ruff lint
         run: ruff check ortf tests
 
       - name: Run Pytest suite
         run: pytest -v
+
+  compose-config:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository (SHA-256)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git fetch --depth 1 origin "${GITHUB_SHA}"
+          git checkout FETCH_HEAD
+
+      - name: Validate docker-compose.yml
+        env:
+          ORTF_MASTER_PASSPHRASE: ci-config-check-only
+        run: docker compose config --quiet

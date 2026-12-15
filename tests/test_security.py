@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from ortf.config import SecurityConfig
 from ortf.models import PIIAction
 from ortf.security import SecurityEngine, passes_luhn, rehydrate_text
@@ -157,6 +159,23 @@ def test_privacy_policy_cannot_be_downgraded_by_header() -> None:
     redact_engine = SecurityEngine(SecurityConfig(default_pii_action=PIIAction.REDACT_LOCAL))
     assert redact_engine.resolve_action(header_action="auto_upgrade_zdr") == PIIAction.REDACT_LOCAL
     assert redact_engine.resolve_action(header_action="block") == PIIAction.BLOCK
+
+
+@pytest.mark.parametrize(
+    ("token_privacy", "header_action"),
+    [(PIIAction.BLOCK, "redact_local"), (PIIAction.REDACT_LOCAL, "block")],
+)
+def test_secure_zdr_redaction_floor_preserves_block(
+    token_privacy: PIIAction, header_action: str
+) -> None:
+    engine = SecurityEngine(SecurityConfig())
+    report = engine.scan_and_enforce(
+        [{"role": "user", "content": "Contact alice@example.org"}],
+        token_privacy=token_privacy,
+        header_action=header_action,
+        force_redact=True,
+    )
+    assert report.blocked is True
 
 
 def test_scans_system_assistant_tool_calls_and_new_token_formats() -> None:

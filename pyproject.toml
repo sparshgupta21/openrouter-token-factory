@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "openrouter-token-factory"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Local-first OpenAI-compatible LLM routing proxy, CLI, and Python SDK for OpenRouter"
 readme = "README.md"
 license = { text = "MIT" }
@@ -40,14 +40,17 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
-  "pytest>=8.3.0",
-  "pytest-asyncio>=0.24.0",
-  "respx>=0.21.1",
-  "ruff>=0.6.0",
+  "pytest==9.2.0",
+  "pytest-asyncio==1.5.0",
+  "respx==0.23.1",
+  "ruff==0.17.7",
 ]
 
 [project.scripts]
 ortf = "ortf.cli:app"
+
+[tool.setuptools.dynamic]
+version = {file = "VERSION"}
 
 [tool.setuptools.packages.find]
 where = ["."]

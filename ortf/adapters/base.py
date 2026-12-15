@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from typing import Any
 
 from ortf.models import RouteDecision
@@ -19,7 +19,7 @@ class ProviderAdapter(ABC):
         """Execute a non-streaming chat completion request."""
 
     @abstractmethod
-    async def chat_completion_stream(
+    def chat_completion_stream(
         self, payload: dict[str, Any], decision: RouteDecision
-    ) -> AsyncIterator[bytes]:
+    ) -> AsyncGenerator[bytes, None]:
         """Execute a streaming chat completion request yielding raw SSE lines/chunks."""

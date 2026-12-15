@@ -127,16 +127,27 @@ class RoutingEngine:
         self.providers_config = providers_config
         self.has_openrouter_key = has_openrouter_key
 
-    def _select_secondary_provider(self) -> tuple[str, ProviderEntryConfig] | None:
+    def _select_secondary_provider(
+        self, *, require_private: bool
+    ) -> tuple[str, ProviderEntryConfig] | None:
         if self.providers_config is None:
             return None
         primary = self.providers_config.primary_provider
         if primary != "openrouter":
             entry = self.providers_config.providers.get(primary)
-            if entry and entry.enabled and entry.type == "openai_compat":
+            if (
+                entry
+                and entry.enabled
+                and entry.type == "openai_compat"
+                and (entry.is_private_local or not require_private)
+            ):
                 return primary, entry
         for name, entry in self.providers_config.providers.items():
-            if entry.enabled and entry.type == "openai_compat":
+            if (
+                entry.enabled
+                and entry.type == "openai_compat"
+                and (entry.is_private_local or not require_private)
+            ):
                 return name, entry
         return None
 
@@ -158,14 +169,12 @@ class RoutingEngine:
     def _estimate_slug_cost_usd(
         self, slug: str, input_tokens: int, max_tokens: int
     ) -> float:
-        if slug.endswith(":free") or slug == "openrouter/free":
+        if slug == "openrouter/free":
             return 0.0
         base_id = slug.split(":floor", 1)[0]
         info = self.catalog.models_by_id.get(slug) or self.catalog.models_by_id.get(base_id)
-        if info is not None:
-            if info.is_free:
-                return 0.0
-            return (input_tokens * info.prompt_price) + (max_tokens * info.completion_price)
+        if info is not None and info.has_known_prices:
+            return self._estimate_cost_usd(info, input_tokens, max_tokens)
         # Conservative baseline for paid or unknown-price models (never silently $0)
         p_rate = self.config.routing.flagship_baseline_prompt_per_1m / 1_000_000.0
         c_rate = self.config.routing.flagship_baseline_completion_per_1m / 1_000_000.0
@@ -180,7 +189,7 @@ class RoutingEngine:
         decision.max_tokens = self._clamp_max_tokens(
             decision.primary_model, profile, decision.max_tokens
         )
-        if decision.provider_name == "openrouter" and decision.mode != RoutingMode.FREE_ONLY:
+        if decision.provider_name == "openrouter":
             candidates = _dedupe_preserve_order(
                 [decision.primary_model, *decision.fallback_models]
             )
@@ -370,6 +379,7 @@ class RoutingEngine:
 
         # Route to enabled secondary OpenAI-compatible provider (e.g. Ollama / Groq)
         # when configured as primary_provider or when OpenRouter key is absent.
+        requires_zdr = security_report.requires_zdr or mode == RoutingMode.SECURE_ZDR
         use_secondary = (
             self.providers_config is not None
             and (
@@ -378,7 +388,7 @@ class RoutingEngine:
             )
         )
         if use_secondary:
-            sec = self._select_secondary_provider()
+            sec = self._select_secondary_provider(require_private=requires_zdr)
             if sec is not None:
                 sec_name, sec_cfg = sec
                 sec_model = (
@@ -401,8 +411,23 @@ class RoutingEngine:
                     profile=profile,
                 )
 
+        if requires_zdr and not self.has_openrouter_key:
+            raise ORTFError(
+                status_code=503,
+                message="ZDR routing requires OpenRouter credentials or a private provider.",
+                error_type="ortf_configuration_error",
+                code="zdr_provider_unavailable",
+            )
+
         # MODE: free-only
         if mode == RoutingMode.FREE_ONLY:
+            if requires_zdr:
+                raise ORTFError(
+                    status_code=400,
+                    message="The free-only mode cannot guarantee ZDR.",
+                    error_type="invalid_request_error",
+                    code="zdr_unavailable_in_free_only",
+                )
             if quota.free_daily_remaining <= 0:
                 raise ORTFError(
                     status_code=429,

@@ -6,14 +6,16 @@ import json
 import logging
 import re
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
 
 import httpx
+from anyio import CancelScope
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from starlette.types import Receive, Scope, Send
 
 from ortf import __version__
 from ortf.adapters.openai_compat import OpenAICompatAdapter
@@ -80,8 +82,6 @@ def _compute_actual_cost(
     completion_tokens: int,
     usage: dict[str, Any] | None = None,
 ) -> float:
-    if selected_model.endswith(":free") or selected_model == "openrouter/free":
-        return 0.0
     if isinstance(usage, dict):
         for cost_key in ("cost", "total_cost"):
             raw_cost = usage.get(cost_key)
@@ -89,11 +89,13 @@ def _compute_actual_cost(
                 return float(raw_cost)
     base_id = selected_model.split(":floor", 1)[0]
     info = catalog.models_by_id.get(base_id) or catalog.models_by_id.get(selected_model)
-    if info is not None:
-        if info.is_free:
-            return 0.0
+    if selected_model == "openrouter/free" or (
+        info is not None and info.is_free and info.has_known_prices
+    ):
+        return 0.0
+    if info is not None and info.has_known_prices:
         return (prompt_tokens * info.prompt_price) + (completion_tokens * info.completion_price)
-    # Unknown non-free model: use conservative flagship baseline instead of silently returning $0
+    # Use the flagship baseline when catalog pricing is unavailable.
     return _compute_baseline_cost(config, prompt_tokens, completion_tokens)
 
 
@@ -130,8 +132,10 @@ class _SSERehydrator:
         self.redaction_map = redaction_map
         self._pending = ""
         self.accumulated_text_parts: list[str] = []
+        self.model: str | None = None
         self.prompt_tokens: int | None = None
         self.completion_tokens: int | None = None
+        self.usage: dict[str, Any] = {}
 
     def _rehydrate_buffered(self, text: str, *, flush: bool = False) -> str:
         if not self.redaction_map:
@@ -156,9 +160,15 @@ class _SSERehydrator:
             obj = json.loads(payload_str)
         except json.JSONDecodeError:
             return chunk
+        if not isinstance(obj, dict):
+            return chunk
 
+        model = obj.get("model")
+        if model:
+            self.model = str(model)
         usage = obj.get("usage")
         if isinstance(usage, dict):
+            self.usage.update({key: value for key, value in usage.items() if value is not None})
             if usage.get("prompt_tokens") is not None:
                 self.prompt_tokens = int(usage["prompt_tokens"])
             if usage.get("completion_tokens") is not None:
@@ -191,6 +201,29 @@ class _SSERehydrator:
             return None
         payload = {"choices": [{"index": 0, "delta": {"content": restored}}]}
         return f"data: {json.dumps(payload)}\n\n".encode()
+
+
+class _SettledStreamingResponse(StreamingResponse):
+    def __init__(
+        self,
+        content: AsyncGenerator[bytes, None],
+        *,
+        headers: dict[str, str],
+        settle: Callable[[], Awaitable[None]],
+    ) -> None:
+        super().__init__(content, media_type="text/event-stream", headers=headers)
+        self._stream = content
+        self._settle = settle
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            with CancelScope(shield=True):
+                try:
+                    await self._stream.aclose()
+                finally:
+                    await self._settle()
 
 
 def create_app(
@@ -371,20 +404,23 @@ def create_app(
         state: ProxyState = request.app.state.ortf
         client_host = request.client.host if request.client else None
         is_loopback = client_host in (None, "127.0.0.1", "::1", "localhost", "testclient")
+        result: dict[str, Any] = {
+            "version": __version__,
+            "default_mode": state.config.routing.default_mode.value,
+        }
         if not is_loopback:
-            await authenticate_bearer_header(state.db, request.headers.get("Authorization"))
+            token = await authenticate_bearer_header(
+                state.db, request.headers.get("Authorization")
+            )
+            return {**result, **await state.db.get_stats_summary(token_id=token.token_id)}
+
         if state.openrouter_adapter.api_key:
             try:
                 await state.catalog.sync_key_quota(state.openrouter_adapter.api_key)
             except httpx.HTTPError as exc:
                 logger.debug("Stats quota refresh skipped: %s", exc)
-        summary = await state.db.get_stats_summary()
-        return {
-            "version": __version__,
-            "default_mode": state.config.routing.default_mode.value,
-            "quota": state.catalog.quota_state.model_dump(mode="json"),
-            **summary,
-        }
+        result["quota"] = state.catalog.quota_state.model_dump(mode="json")
+        return {**result, **await state.db.get_stats_summary()}
 
     @fastapi_app.post("/v1/chat/completions")
     async def chat_completions(request: Request) -> Any:
@@ -592,7 +628,7 @@ def create_app(
         # 9. Dispatch upstream (supporting secondary adapters & 402 -> :free fallback in auto mode)
         async def _dispatch_stream(
             active_payload: dict[str, Any], active_decision: Any
-        ) -> tuple[str, bytes, AsyncIterator[bytes]]:
+        ) -> tuple[str, bytes, AsyncGenerator[bytes, None]]:
             if active_decision.provider_name != "openrouter":
                 sec_adapter = state.secondary_adapters[active_decision.provider_name]
                 raw_iter = sec_adapter.chat_completion_stream(active_payload, active_decision)
@@ -710,63 +746,81 @@ def create_app(
                     headers["X-ORTF-Security-Warning"] = "injection_pattern_detected"
 
                 rehydrator = _SSERehydrator(sec_report.redaction_map)
-                stream_owns_reservation = True
+                stream_started = False
+                stream_finished = False
 
-                async def event_stream() -> AsyncIterator[bytes]:
+                async def event_stream() -> AsyncGenerator[bytes, None]:
+                    nonlocal stream_started, stream_finished
+                    stream_started = True
+                    yield rehydrator.process_chunk(first_chunk)
+                    async for chunk in rest_iter:
+                        if chunk.decode("utf-8", errors="replace").strip() == "data: [DONE]":
+                            flushed = rehydrator.flush_chunk()
+                            if flushed is not None:
+                                yield flushed
+                        yield rehydrator.process_chunk(chunk)
+
+                    stream_finished = True
+                    flushed = rehydrator.flush_chunk()
+                    if flushed is not None:
+                        yield flushed
+
+                async def settle_stream() -> None:
                     try:
-                        yield rehydrator.process_chunk(first_chunk)
-                        async for chunk in rest_iter:
-                            if chunk.decode("utf-8", errors="replace").strip() == "data: [DONE]":
-                                flushed = rehydrator.flush_chunk()
-                                if flushed is not None:
-                                    yield flushed
-                            yield rehydrator.process_chunk(chunk)
-
-                        flushed = rehydrator.flush_chunk()
-                        if flushed is not None:
-                            yield flushed
-
-                        prompt_toks = rehydrator.prompt_tokens or profile.estimated_input_tokens
-                        comp_toks = rehydrator.completion_tokens or max(
-                            1, count_text_tokens("".join(rehydrator.accumulated_text_parts))
-                        )
-                        actual_cost = _compute_actual_cost(
-                            state.config,
-                            state.catalog,
-                            used_model,
-                            prompt_toks,
-                            comp_toks,
-                        )
-                        baseline_cost = _compute_baseline_cost(
-                            state.config,
-                            prompt_toks + tokens_saved_comp,
-                            comp_toks,
-                        )
-                        latency_ms = int((time.monotonic() - t_start) * 1000)
-                        await state.db.record_ledger_entry(
-                            token_id=token_record.token_id,
-                            mode=decision.mode.value,
-                            tier=decision.tier.value,
-                            selected_model=used_model,
-                            provider_name=decision.provider_name,
-                            cache_hit=False,
-                            pii_triggered=sec_report.has_sensitive_data,
-                            prompt_tokens=prompt_toks,
-                            completion_tokens=comp_toks,
-                            tokens_saved_compression=tokens_saved_comp,
-                            actual_cost_usd=actual_cost,
-                            baseline_flagship_cost_usd=baseline_cost,
-                            latency_ms=latency_ms,
-                            status_code=200,
-                        )
+                        try:
+                            await rest_iter.aclose()
+                        finally:
+                            if not stream_started:
+                                rehydrator.process_chunk(first_chunk)
+                            prompt_toks = rehydrator.prompt_tokens
+                            if prompt_toks is None:
+                                prompt_toks = profile.estimated_input_tokens
+                            comp_toks = rehydrator.completion_tokens
+                            if comp_toks is None:
+                                partial_output = "".join(rehydrator.accumulated_text_parts)
+                                if partial_output or stream_finished:
+                                    comp_toks = max(1, count_text_tokens(partial_output))
+                                else:
+                                    comp_toks = decision.max_tokens
+                            actual_cost = _compute_actual_cost(
+                                state.config,
+                                state.catalog,
+                                rehydrator.model or used_model,
+                                prompt_toks,
+                                comp_toks,
+                                rehydrator.usage,
+                            )
+                            baseline_cost = _compute_baseline_cost(
+                                state.config,
+                                prompt_toks + tokens_saved_comp,
+                                comp_toks,
+                            )
+                            await state.db.record_ledger_entry(
+                                token_id=token_record.token_id,
+                                mode=decision.mode.value,
+                                tier=decision.tier.value,
+                                selected_model=used_model,
+                                provider_name=decision.provider_name,
+                                cache_hit=False,
+                                pii_triggered=sec_report.has_sensitive_data,
+                                prompt_tokens=prompt_toks,
+                                completion_tokens=comp_toks,
+                                tokens_saved_compression=tokens_saved_comp,
+                                actual_cost_usd=actual_cost,
+                                baseline_flagship_cost_usd=baseline_cost,
+                                latency_ms=int((time.monotonic() - t_start) * 1000),
+                                status_code=200,
+                            )
                     finally:
                         await state.budget_guard.release(token_record.token_id, reserved_usd)
 
-                return StreamingResponse(
+                response = _SettledStreamingResponse(
                     event_stream(),
-                    media_type="text/event-stream",
                     headers=headers,
+                    settle=settle_stream,
                 )
+                stream_owns_reservation = True
+                return response
 
             # Non-streaming completion
             try:
@@ -894,7 +948,8 @@ def create_app(
             return JSONResponse(content=upstream_resp, headers=headers)
         finally:
             if not stream_owns_reservation:
-                await state.budget_guard.release(token_record.token_id, reserved_usd)
+                with CancelScope(shield=True):
+                    await state.budget_guard.release(token_record.token_id, reserved_usd)
 
     return fastapi_app
 

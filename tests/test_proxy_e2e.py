@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+from collections.abc import AsyncIterator
+from typing import Any
 
 import httpx
 import pytest
 import respx
+from starlette.types import Message
 
+from ortf.adapters.openrouter import OpenRouterAdapter
 from ortf.catalog import CatalogService
-from ortf.config import ORTFConfig
+from ortf.config import HealthConfig, ORTFConfig, SecurityConfig
 from ortf.db import DatabaseManager
+from ortf.models import ComplexityTier, RouteDecision, RoutingMode
 from ortf.proxy import create_app
 from ortf.vault import create_client_token
 
@@ -599,3 +605,397 @@ async def test_proxy_sse_first_chunk_error_failover_tool_calls_and_remote_stats_
                 assert "alice@secret.io" in msg["content"]
                 assert "alice@secret.io" not in msg["tool_calls"][0]["function"]["arguments"]
                 assert "[ORTF_SEC_1]" in msg["tool_calls"][0]["function"]["arguments"]
+
+
+@pytest.mark.parametrize(
+    ("host", "auth"),
+    [
+        ("127.0.0.1", "valid"),
+        ("127.0.0.1", "invalid"),
+        ("127.0.0.1", "revoked"),
+        ("127.0.0.1", "none"),
+        ("192.0.2.99", "valid"),
+        ("192.0.2.99", "none"),
+    ],
+)
+async def test_stats_scope_authenticated_clients_and_preserve_local_dashboard(
+    db: DatabaseManager, host: str, auth: str
+) -> None:
+    token, client_record = await create_client_token(db, name="client-one")
+    revoked_token, other_record = await create_client_token(db, name="client-two")
+    await db.revoke_client_token(other_record.token_id)
+    for record, prompt_tokens in [(client_record, 2), (other_record, 10)]:
+        await db.record_ledger_entry(
+            token_id=record.token_id,
+            mode="auto",
+            tier="light",
+            selected_model="example/model",
+            provider_name="openrouter",
+            cache_hit=False,
+            pii_triggered=False,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=1,
+            tokens_saved_compression=0,
+            actual_cost_usd=0.001 * prompt_tokens,
+            baseline_flagship_cost_usd=0.02,
+            latency_ms=10,
+            status_code=200,
+        )
+
+    catalog = _seeded_catalog()
+    catalog.quota_state.free_daily_remaining = 17
+    app = create_app(
+        config=ORTFConfig(
+            security=SecurityConfig(allowed_client_hosts=["127.0.0.1", "192.0.2.99"]),
+            health=HealthConfig(circuit_breaker_failure_threshold=1),
+        ),
+        db=db,
+        catalog=catalog,
+        master_api_key="",
+    )
+    bearer = {"valid": token, "invalid": "invalid-token", "revoked": revoked_token}.get(auth)
+    headers = {"Authorization": f"Bearer {bearer}"} if bearer else {}
+    transport = httpx.ASGITransport(app=app, client=(host, 50000))
+    try:
+        async with app.router.lifespan_context(app):
+            await app.state.ortf.circuit_breaker.record_failure("example/model")
+            async with httpx.AsyncClient(transport=transport, base_url="http://ortf.test") as client:
+                response = await client.get("/v1/ortf/stats", headers=headers)
+    finally:
+        await catalog.close()
+
+    if host == "192.0.2.99" and auth == "none":
+        assert response.status_code == 401
+        return
+
+    assert response.status_code == 200
+    stats = response.json()
+    if host == "127.0.0.1":
+        assert stats["total_requests"] == 2
+        assert stats["total_prompt_tokens"] == 12
+        assert stats["total_actual_cost_usd"] == 0.012
+        assert {row["client_name"] for row in stats["recent_requests"]} == {
+            "client-one", "client-two",
+        }
+        assert stats["quota"]["free_daily_remaining"] == 17
+        assert [row["route_key"] for row in stats["quarantined_routes"]] == ["example/model"]
+    else:
+        assert stats["total_requests"] == 1
+        assert stats["total_prompt_tokens"] == 2
+        assert stats["total_actual_cost_usd"] == 0.002
+        assert [row["client_name"] for row in stats["recent_requests"]] == ["client-one"]
+        assert "quota" not in stats
+        assert "quarantined_routes" not in stats
+
+
+@pytest.fixture
+def openrouter_failover_decision() -> RouteDecision:
+    return RouteDecision(
+        provider_name="openrouter",
+        mode=RoutingMode.PAID,
+        tier=ComplexityTier.LIGHT,
+        primary_model="example/first",
+        fallback_models=["example/first", "example/second", "example/third"],
+        max_tokens=100,
+    )
+
+
+@pytest.mark.parametrize(
+    "prelude",
+    [
+        (
+            'data: {"choices":[{"delta":{"role":"assistant","content":""}}]}\n\n'
+            'data: {"error":{"code":502}}\n\n'
+        ),
+        "data: [DONE]\n\n",
+        'data: {"error":{"code":502}}\n\n',
+    ],
+    ids=["role-then-error", "done", "retry-payload"],
+)
+async def test_sse_failover_waits_for_output_and_excludes_failed_models(
+    prelude: str, openrouter_failover_decision: RouteDecision
+) -> None:
+    role_frame = 'data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n'
+    tool_frame = 'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1"}]}}]}\n\n'
+
+    with respx.mock as mock_router:
+        route = mock_router.post("https://openrouter.ai/api/v1/chat/completions").mock(
+            side_effect=[
+                httpx.Response(200, text=prelude),
+                httpx.Response(200, text=role_frame + tool_frame + "data: [DONE]\n\n"),
+            ]
+        )
+        async with httpx.AsyncClient() as client:
+            adapter = OpenRouterAdapter(api_key="test-key", client=client)
+            model, first, remaining = await adapter.open_stream_with_failover(
+                {}, openrouter_failover_decision
+            )
+            chunks = first + b"".join([chunk async for chunk in remaining])
+
+    assert model == "example/second"
+    assert chunks.decode() == role_frame + tool_frame + "data: [DONE]\n\n"
+    retried = json.loads(route.calls[1].request.content)
+    assert retried["model"] == "example/second"
+    assert "example/first" not in retried.get("models", [])
+
+
+@pytest.mark.parametrize(
+    ("field", "tail"),
+    [
+        ("reasoning", 'data: {"error":{"code":502}}\n\n'),
+        ("reasoning_content", 'data: {"error":{"code":502}}\n\n'),
+        ("refusal", "data: [DONE]\n\n"),
+    ],
+    ids=["reasoning", "reasoning-content", "refusal"],
+)
+async def test_sse_commits_on_reasoning_or_refusal(
+    field: str, tail: str, openrouter_failover_decision: RouteDecision
+) -> None:
+    frame = {"choices": [{"delta": {field: "Output", "content": ""}}]}
+    stream = f"data: {json.dumps(frame)}\n\n{tail}"
+
+    with respx.mock as mock_router:
+        route = mock_router.post("https://openrouter.ai/api/v1/chat/completions").mock(
+            return_value=httpx.Response(200, text=stream)
+        )
+        async with httpx.AsyncClient() as client:
+            adapter = OpenRouterAdapter(api_key="test-key", client=client)
+            model, first, remaining = await adapter.open_stream_with_failover(
+                {}, openrouter_failover_decision
+            )
+            chunks = first + b"".join([chunk async for chunk in remaining])
+
+    assert model == "example/first"
+    assert chunks.decode() == stream
+    assert route.call_count == 1
+
+
+async def test_non_streaming_failover_excludes_failed_models(
+    openrouter_failover_decision: RouteDecision,
+) -> None:
+    with respx.mock as mock_router:
+        route = mock_router.post("https://openrouter.ai/api/v1/chat/completions").mock(
+            side_effect=[httpx.Response(502), httpx.Response(200, json={"model": "example/second"})]
+        )
+        async with httpx.AsyncClient() as client:
+            adapter = OpenRouterAdapter(api_key="test-key", client=client)
+            _, model = await adapter.chat_completion_with_failover({}, openrouter_failover_decision)
+
+    assert model == "example/second"
+    retried = json.loads(route.calls[1].request.content)
+    assert retried["model"] == "example/second"
+    assert retried["models"] == ["example/second", "example/third"]
+
+
+async def test_sse_keepalives_do_not_extend_first_token_deadline(
+    openrouter_failover_decision: RouteDecision,
+) -> None:
+    output = b'data: {"choices":[{"delta":{"content":"Output"}}]}\n\ndata: [DONE]\n\n'
+
+    class KeepaliveStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            for _ in range(12):
+                await asyncio.sleep(0.02)
+                yield b": keepalive\n\n"
+            yield output
+
+    with respx.mock as mock_router:
+        mock_router.post("https://openrouter.ai/api/v1/chat/completions").mock(
+            side_effect=[
+                httpx.Response(200, stream=KeepaliveStream()),
+                httpx.Response(200, content=output),
+            ]
+        )
+        async with httpx.AsyncClient() as client:
+            adapter = OpenRouterAdapter(
+                api_key="test-key", client=client, stream_first_token_timeout_seconds=0.15
+            )
+            model, first, remaining = await adapter.open_stream_with_failover(
+                {}, openrouter_failover_decision
+            )
+            chunks = first + b"".join([chunk async for chunk in remaining])
+
+    assert model == "example/second"
+    assert chunks == output
+
+
+@pytest.mark.parametrize(
+    ("served_model", "reported_cost", "expected_cost"),
+    [
+        ("gamma/cheap-8b", {"cost": 0.000009}, 0.000009),
+        ("gamma/cheap-8b", {}, 0.000002),
+        (None, {"total_cost": 0.000009}, 0.000009),
+    ],
+    ids=["paid-reported-cost", "paid-catalog-price", "free-with-reported-total-cost"],
+)
+async def test_auto_stream_settles_cost_after_attempting_free_model(
+    db: DatabaseManager,
+    served_model: str | None,
+    reported_cost: dict[str, float],
+    expected_cost: float,
+) -> None:
+    token, record = await create_client_token(db, name="fallback-client", daily_budget_usd=0.0001)
+    frame: dict[str, Any] = {"choices": [{"delta": {"content": "Hello"}}]}
+    if served_model is not None:
+        frame["model"] = served_model
+    usage = {"prompt_tokens": 10, "completion_tokens": 5, **reported_cost}
+    stream = (
+        f"data: {json.dumps(frame)}\n\n"
+        f"data: {json.dumps({'usage': usage})}\n\n"
+        "data: [DONE]\n\n"
+    )
+    catalog = _seeded_catalog()
+    app = create_app(config=ORTFConfig(), db=db, catalog=catalog, master_api_key="test-key")
+    transport = httpx.ASGITransport(app=app)
+    try:
+        with respx.mock as mock_router:
+            mock_router.route(host="ortf.test").pass_through()
+            mock_router.get("https://openrouter.ai/api/v1/key").mock(
+                return_value=httpx.Response(200, json={"data": {"limit_remaining": 5.0}})
+            )
+            mock_router.get("https://openrouter.ai/api/v1/credits").mock(
+                return_value=httpx.Response(200, json={"data": {"total_credits": 5.0}})
+            )
+            mock_router.get(url__startswith="https://openrouter.ai/api/v1/models/").mock(
+                return_value=httpx.Response(200, json={"data": {"endpoints": []}})
+            )
+            route = mock_router.post("https://openrouter.ai/api/v1/chat/completions").mock(
+                return_value=httpx.Response(200, text=stream)
+            )
+            async with (
+                app.router.lifespan_context(app),
+                httpx.AsyncClient(transport=transport, base_url="http://ortf.test") as client,
+            ):
+                response = await client.post(
+                    "/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {token}"},
+                    json={
+                        "model": "ortf/auto",
+                        "messages": [{"role": "user", "content": "Hi"}],
+                        "stream": True,
+                        "max_tokens": 100,
+                    },
+                )
+
+                assert response.status_code == 200
+                body = json.loads(route.calls.last.request.content)
+                assert body["model"] == "alpha/fast-3b:free"
+                assert body["models"] == ["alpha/fast-3b:free", "gamma/cheap-8b:floor"]
+                rows = (await db.get_stats_summary(token_id=record.token_id))["recent_requests"]
+                assert len(rows) == 1
+                assert rows[0]["actual_cost_usd"] == pytest.approx(expected_cost)
+
+                guard = app.state.ortf.budget_guard
+                remaining = record.daily_budget_usd - expected_cost - 0.000001
+                assert await guard.check_and_reserve(db, record, remaining) == remaining
+                await guard.release(record.token_id, remaining)
+    finally:
+        await catalog.close()
+
+
+class _InterruptedSSE(httpx.AsyncByteStream):
+    def __init__(self, usage: dict[str, int | float] | None) -> None:
+        self.usage = usage
+        self.waiting = asyncio.Event()
+        self.closed = False
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        frame: dict[str, Any] = {"choices": [{"delta": {"content": "Hello"}}]}
+        if self.usage is not None:
+            frame["usage"] = self.usage
+        yield f"data: {json.dumps(frame)}\n\n".encode()
+        self.waiting.set()
+        await asyncio.Event().wait()
+
+    async def aclose(self) -> None:
+        await asyncio.sleep(0)
+        self.closed = True
+
+
+@pytest.mark.parametrize("interrupt", ["disconnect", "cancel", "send-error"])
+async def test_interrupted_stream_settles_budget_and_closes_upstream(
+    db: DatabaseManager, interrupt: str
+) -> None:
+    token, record = await create_client_token(db, name="stream-client", daily_budget_usd=0.0001)
+    usage = (
+        {"prompt_tokens": 19, "completion_tokens": 0, "cost": 0.000002}
+        if interrupt != "cancel"
+        else None
+    )
+    upstream = _InterruptedSSE(usage)
+    catalog = _seeded_catalog()
+    app = create_app(config=ORTFConfig(), db=db, catalog=catalog, master_api_key="test-key")
+    request_body = json.dumps({
+        "model": "ortf/paid",
+        "messages": [{"role": "user", "content": "Hi"}],
+        "stream": True,
+        "max_tokens": 300,
+    }).encode()
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.4" if interrupt == "send-error" else "2.3"},
+        "method": "POST",
+        "path": "/v1/chat/completions",
+        "query_string": b"",
+        "headers": [(b"authorization", f"Bearer {token}".encode())],
+        "client": ("127.0.0.1", 50000),
+    }
+    messages: list[Message] = []
+    request_sent = False
+
+    async def receive() -> Message:
+        nonlocal request_sent
+        if not request_sent:
+            request_sent = True
+            return {"type": "http.request", "body": request_body}
+        if interrupt == "disconnect":
+            await upstream.waiting.wait()
+            return {"type": "http.disconnect"}
+        await asyncio.Event().wait()
+        raise AssertionError("Expected the ASGI request to be cancelled")
+
+    async def send(message: Message) -> None:
+        messages.append(message)
+        if interrupt == "send-error" and message["type"] == "http.response.start":
+            raise OSError("Client connection closed")
+
+    try:
+        with respx.mock(assert_all_called=False) as mock_router:
+            mock_router.get("https://openrouter.ai/api/v1/key").mock(
+                return_value=httpx.Response(200, json={"data": {"limit_remaining": 5.0}})
+            )
+            mock_router.get("https://openrouter.ai/api/v1/credits").mock(
+                return_value=httpx.Response(200, json={"data": {"total_credits": 5.0}})
+            )
+            mock_router.get(url__startswith="https://openrouter.ai/api/v1/models/").mock(
+                return_value=httpx.Response(200, json={"data": {"endpoints": []}})
+            )
+            mock_router.post("https://openrouter.ai/api/v1/chat/completions").mock(
+                return_value=httpx.Response(200, stream=upstream)
+            )
+            async with app.router.lifespan_context(app), asyncio.timeout(3):
+                task = asyncio.create_task(app(scope, receive, send))
+                if interrupt == "cancel":
+                    await upstream.waiting.wait()
+                    task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await task
+                elif interrupt == "send-error":
+                    with pytest.raises(OSError, match="Client connection closed"):
+                        await task
+                else:
+                    await task
+
+                assert messages[0]["status"] == 200
+                rows = (await db.get_stats_summary())["recent_requests"]
+                assert len(rows) == 1
+                assert rows[0]["token_id"] == record.token_id
+                assert rows[0]["prompt_tokens"] == (19 if usage else 5)
+                assert rows[0]["completion_tokens"] == (0 if usage else 1)
+                assert rows[0]["actual_cost_usd"] == pytest.approx(0.000002 if usage else 0.0000007)
+                assert upstream.closed
+                guard = app.state.ortf.budget_guard
+                assert await guard.check_and_reserve(db, record, 0.00006) == 0.00006
+                await guard.release(record.token_id, 0.00006)
+    finally:
+        await catalog.close()

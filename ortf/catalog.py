@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 import time
 from typing import Any
@@ -105,8 +106,10 @@ class CatalogService:
             name = str(item.get("name") or model_id)
             context_length = int(item.get("context_length") or 8192)
             pricing = item.get("pricing") or {}
-            prompt_price = _parse_float(pricing.get("prompt"), 0.0)
-            completion_price = _parse_float(pricing.get("completion"), 0.0)
+            prompt_price = _parse_float(pricing.get("prompt"), math.nan)
+            completion_price = _parse_float(pricing.get("completion"), math.nan)
+            has_prompt_price = math.isfinite(prompt_price) and prompt_price >= 0.0
+            has_completion_price = math.isfinite(completion_price) and completion_price >= 0.0
             supported_params = [str(p) for p in (item.get("supported_parameters") or [])]
 
             is_free = model_id.endswith(":free")
@@ -122,8 +125,9 @@ class CatalogService:
                     id=model_id,
                     name=name,
                     context_length=context_length,
-                    prompt_price=prompt_price,
-                    completion_price=completion_price,
+                    prompt_price=prompt_price if has_prompt_price else 0.0,
+                    completion_price=completion_price if has_completion_price else 0.0,
+                    has_known_prices=has_prompt_price and has_completion_price,
                     supported_parameters=supported_params,
                     is_free=is_free,
                     free_subtier=free_subtier,

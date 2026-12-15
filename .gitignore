@@ -34,6 +34,7 @@ htmlcov/
 # Local runtime state & secrets
 .env
 .env.*
+!.env.example
 *.db
 *.db-wal
 *.db-shm
