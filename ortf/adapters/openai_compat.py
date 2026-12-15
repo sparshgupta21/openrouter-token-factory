@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import os
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from typing import Any
 
 import httpx
+from anyio import CancelScope
 
 from ortf.adapters.base import ProviderAdapter
 from ortf.config import ProviderEntryConfig
@@ -71,18 +72,20 @@ class OpenAICompatAdapter(ProviderAdapter):
 
     async def chat_completion_stream(
         self, payload: dict[str, Any], decision: RouteDecision
-    ) -> AsyncIterator[bytes]:
+    ) -> AsyncGenerator[bytes, None]:
         body = dict(payload)
         body["model"] = self._resolve_model(decision)
         body["stream"] = True
         body.setdefault("max_tokens", decision.max_tokens)
 
-        async with self.client.stream(
+        stream_ctx = self.client.stream(
             "POST",
             f"{self.base_url}/chat/completions",
             json=body,
             headers=self._headers(),
-        ) as resp:
+        )
+        resp = await stream_ctx.__aenter__()
+        try:
             if resp.status_code != 200:
                 err_body = await resp.aread()
                 raise ORTFError(
@@ -94,3 +97,6 @@ class OpenAICompatAdapter(ProviderAdapter):
             async for line in resp.aiter_lines():
                 if line.startswith("data:"):
                     yield (line + "\n\n").encode("utf-8")
+        finally:
+            with CancelScope(shield=True):
+                await stream_ctx.__aexit__(None, None, None)

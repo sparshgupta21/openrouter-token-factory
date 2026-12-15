@@ -243,11 +243,13 @@ class SecurityEngine:
         force_redact: bool = False,
     ) -> SecurityReport:
         """Scan user/tool messages, enforce PII policy, and sanitize injection beacons."""
-        effective_action = (
-            PIIAction.REDACT_LOCAL
-            if force_redact
-            else self.resolve_action(header_action=header_action, token_privacy=token_privacy)
+        effective_action = self.resolve_action(
+            header_action=header_action, token_privacy=token_privacy
         )
+        if force_redact and (
+            _PRIVACY_STRICTNESS[effective_action] < _PRIVACY_STRICTNESS[PIIAction.REDACT_LOCAL]
+        ):
+            effective_action = PIIAction.REDACT_LOCAL
 
         sanitized_messages = copy.deepcopy(messages)
         findings_set: list[str] = []

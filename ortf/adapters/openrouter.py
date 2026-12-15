@@ -5,10 +5,12 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
+from contextlib import aclosing
 from typing import Any
 
 import httpx
+from anyio import CancelScope
 
 from ortf.adapters.base import ProviderAdapter
 from ortf.health import CircuitBreaker
@@ -19,6 +21,16 @@ RETRYABLE_STATUS_CODES = {429, 502, 503, 504}
 
 def _is_meta_router(model_id: str) -> bool:
     return model_id.startswith("openrouter/")
+
+
+def _has_stream_output(frame: dict[str, Any]) -> bool:
+    for choice in frame.get("choices") or []:
+        delta = choice.get("delta") if isinstance(choice, dict) else None
+        if isinstance(delta, dict) and (
+            delta.get("content") or delta.get("tool_calls") or delta.get("function_call")
+        ):
+            return True
+    return False
 
 
 class OpenRouterAdapter(ProviderAdapter):
@@ -167,61 +179,67 @@ class OpenRouterAdapter(ProviderAdapter):
         payload: dict[str, Any],
         decision: RouteDecision,
         model_id: str,
-    ) -> tuple[bytes, AsyncIterator[bytes]]:
-        """Attempt to open an SSE stream and receive the first non-empty `data:` chunk."""
+    ) -> tuple[bytes, AsyncGenerator[bytes, None]]:
+        """Open SSE and confirm a content or tool delta before committing the stream."""
         url = f"{self.base_url}/chat/completions"
         body = self._build_upstream_payload(
             payload, decision, model_override=model_id, stream=True
         )
         t0 = time.monotonic()
         stream_ctx = self.client.stream("POST", url, json=body, headers=self._headers())
-        resp = await asyncio.wait_for(
-            stream_ctx.__aenter__(),
-            timeout=self.stream_first_token_timeout_seconds,
-        )
-
-        if resp.status_code != 200:
-            err_body = await resp.aread()
-            await stream_ctx.__aexit__(None, None, None)
-            raise ORTFError(
-                status_code=resp.status_code,
-                message=f"Upstream stream error ({resp.status_code}): {err_body.decode('utf-8', 'replace')[:300]}",
-                error_type="upstream_error",
-                code="upstream_stream_error",
-            )
-
-        line_iter = resp.aiter_lines()
-        first_chunk: bytes | None = None
+        entered = False
+        initial_chunks: list[bytes] = []
         try:
-            while True:
-                line = await asyncio.wait_for(
-                    line_iter.__anext__(),
-                    timeout=self.stream_first_token_timeout_seconds,
-                )
-                if line.startswith("data:") and line[5:].strip():
+            async with asyncio.timeout(self.stream_first_token_timeout_seconds):
+                resp = await stream_ctx.__aenter__()
+                entered = True
+                if resp.status_code != 200:
+                    err_body = await resp.aread()
+                    raise ORTFError(
+                        status_code=resp.status_code,
+                        message=f"Upstream stream error ({resp.status_code}): {err_body.decode('utf-8', 'replace')[:300]}",
+                        error_type="upstream_error",
+                        code="upstream_stream_error",
+                    )
+
+                line_iter = resp.aiter_lines()
+                async for line in line_iter:
+                    if not line.startswith("data:"):
+                        continue
                     payload_text = line[5:].strip()
-                    if payload_text != "[DONE]":
-                        try:
-                            first_obj = json.loads(payload_text)
-                        except json.JSONDecodeError:
-                            first_obj = None
-                        if isinstance(first_obj, dict) and isinstance(first_obj.get("error"), dict):
-                            err_obj = first_obj["error"]
-                            err_code = int(err_obj.get("code") or 502)
-                            err_msg = str(err_obj.get("message") or "Upstream SSE error")
-                            raise ORTFError(
-                                status_code=err_code,
-                                message=f"Upstream SSE error ({err_code}): {err_msg}",
-                                error_type="upstream_error",
-                                code="upstream_stream_error",
-                            )
-                    first_chunk = (line + "\n\n").encode("utf-8")
-                    break
-        except ORTFError:
-            await stream_ctx.__aexit__(None, None, None)
-            raise
-        except Exception as exc:
-            await stream_ctx.__aexit__(type(exc), exc, None)
+                    if payload_text == "[DONE]":
+                        raise EOFError("Upstream sent [DONE] before any output")
+                    try:
+                        frame = json.loads(payload_text)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(frame, dict):
+                        continue
+                    if isinstance(frame.get("error"), dict):
+                        err_obj = frame["error"]
+                        err_code = int(err_obj.get("code") or 502)
+                        err_msg = str(err_obj.get("message") or "Upstream SSE error")
+                        raise ORTFError(
+                            status_code=err_code,
+                            message=f"Upstream SSE error ({err_code}): {err_msg}",
+                            error_type="upstream_error",
+                            code="upstream_stream_error",
+                        )
+                    initial_chunks.append((line + "\n\n").encode("utf-8"))
+                    if _has_stream_output(frame):
+                        break
+                else:
+                    raise EOFError("Upstream closed the stream before any output")
+
+            if self.circuit_breaker is not None:
+                ttft_ms = (time.monotonic() - t0) * 1000.0
+                await self.circuit_breaker.record_success(model_id, ttft_ms)
+        except BaseException as exc:
+            if entered:
+                with CancelScope(shield=True):
+                    await stream_ctx.__aexit__(type(exc), exc, exc.__traceback__)
+            if not isinstance(exc, Exception) or isinstance(exc, ORTFError):
+                raise
             raise ORTFError(
                 status_code=504 if isinstance(exc, asyncio.TimeoutError) else 502,
                 message=f"Stream failed before first token from '{model_id}': {exc}",
@@ -229,12 +247,10 @@ class OpenRouterAdapter(ProviderAdapter):
                 code="pre_token_stream_failure",
             ) from exc
 
-        ttft_ms = (time.monotonic() - t0) * 1000.0
-        if self.circuit_breaker is not None:
-            await self.circuit_breaker.record_success(model_id, ttft_ms)
-
-        async def _remaining_chunks() -> AsyncIterator[bytes]:
+        async def _remaining_chunks() -> AsyncGenerator[bytes, None]:
             try:
+                for chunk in initial_chunks:
+                    yield chunk
                 async for line in line_iter:
                     if not line:
                         continue
@@ -243,22 +259,25 @@ class OpenRouterAdapter(ProviderAdapter):
                     else:
                         yield (line + "\n").encode("utf-8")
             finally:
-                await stream_ctx.__aexit__(None, None, None)
+                with CancelScope(shield=True):
+                    await stream_ctx.__aexit__(None, None, None)
 
-        assert first_chunk is not None
-        return first_chunk, _remaining_chunks()
+        chunks = _remaining_chunks()
+        # Start the generator so aclose() owns the connection from handoff onward.
+        return await anext(chunks), chunks
 
     async def open_stream_with_failover(
         self, payload: dict[str, Any], decision: RouteDecision
-    ) -> tuple[str, bytes, AsyncIterator[bytes]]:
+    ) -> tuple[str, bytes, AsyncGenerator[bytes, None]]:
         """Open SSE stream with pre-first-token failover across candidate fallback models."""
         attempt_models = self._candidate_models(decision)
 
         last_error: ORTFError | None = None
-        for model_id in attempt_models:
+        for index, model_id in enumerate(attempt_models):
+            attempt = decision.model_copy(update={"fallback_models": attempt_models[index:]})
             try:
                 first_chunk, rest_iter = await self._try_open_stream(
-                    payload, decision, model_id
+                    payload, attempt, model_id
                 )
                 return model_id, first_chunk, rest_iter
             except (TimeoutError, ORTFError, httpx.HTTPError) as exc:
@@ -281,8 +300,9 @@ class OpenRouterAdapter(ProviderAdapter):
 
     async def chat_completion_stream(
         self, payload: dict[str, Any], decision: RouteDecision
-    ) -> AsyncIterator[bytes]:
+    ) -> AsyncGenerator[bytes, None]:
         _, first_chunk, rest_iter = await self.open_stream_with_failover(payload, decision)
-        yield first_chunk
-        async for chunk in rest_iter:
-            yield chunk
+        async with aclosing(rest_iter):
+            yield first_chunk
+            async for chunk in rest_iter:
+                yield chunk

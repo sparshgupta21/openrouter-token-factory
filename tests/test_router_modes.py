@@ -9,7 +9,7 @@ import pytest
 import respx
 
 from ortf.catalog import CatalogService
-from ortf.config import ORTFConfig
+from ortf.config import ORTFConfig, ProviderEntryConfig, ProvidersConfig
 from ortf.health import FreeRPMPacer, SessionStickiness
 from ortf.models import (
     ClientTokenRecord,
@@ -362,3 +362,98 @@ async def test_fast_mode_respects_zdr_and_worst_case_cost_includes_paid_fallback
         requested_model="vendor/unknown-price-paid",
     )
     assert d_unknown.estimated_cost_usd > 0.0
+
+
+@pytest.mark.parametrize(
+    ("mode", "requires_zdr", "is_private", "has_openrouter_key", "expected_provider"),
+    [
+        ("ortf/fast", True, False, True, "openrouter"),
+        ("ortf/secure-zdr", False, False, True, "openrouter"),
+        ("ortf/auto", True, False, False, None),
+        ("ortf/auto", True, True, False, "secondary"),
+        ("ortf/free-only", True, False, True, None),
+    ],
+)
+async def test_zdr_secondary_provider_must_be_private(
+    mode: str,
+    requires_zdr: bool,
+    is_private: bool,
+    has_openrouter_key: bool,
+    expected_provider: str | None,
+) -> None:
+    catalog = CatalogService()
+    engine = RoutingEngine(
+        config=ORTFConfig(),
+        catalog=catalog,
+        pacer=FreeRPMPacer(18),
+        providers_config=ProvidersConfig(
+            primary_provider="secondary",
+            providers={
+                "secondary": ProviderEntryConfig(
+                    enabled=True,
+                    base_url="https://secondary.example",
+                    is_private_local=is_private,
+                )
+            },
+        ),
+        has_openrouter_key=has_openrouter_key,
+    )
+    try:
+        with respx.mock:
+            if expected_provider is None:
+                with pytest.raises(ORTFError, match="ZDR"):
+                    await engine.route(
+                        profile=_make_profile(ComplexityTier.LIGHT),
+                        security_report=SecurityReport(requires_zdr=requires_zdr),
+                        quota=KeyQuotaState(credit_remaining=5.0),
+                        requested_model=mode,
+                    )
+                return
+            decision = await engine.route(
+                profile=_make_profile(ComplexityTier.LIGHT),
+                security_report=SecurityReport(requires_zdr=requires_zdr),
+                quota=KeyQuotaState(credit_remaining=5.0),
+                requested_model=mode,
+            )
+        assert decision.provider_name == expected_provider
+        assert decision.zdr_enforced
+        if expected_provider == "openrouter":
+            assert decision.provider_preferences["zdr"] is True
+            assert decision.provider_preferences["data_collection"] == "deny"
+    finally:
+        await catalog.close()
+
+
+@pytest.mark.parametrize(
+    ("slug", "prices", "expected_cost"),
+    [
+        ("openrouter/auto", {}, 0.0024),
+        ("openrouter/auto", {"prompt": "", "completion": ""}, 0.0024),
+        ("vendor/paid", {"prompt": "", "completion": "0.000001"}, 0.0024),
+        ("vendor/basic:free", {}, 0.0024),
+        ("vendor/basic:free", {"prompt": "0", "completion": "0"}, 0.0),
+    ],
+)
+async def test_budget_uses_baseline_for_missing_catalog_prices(
+    slug: str, prices: dict[str, str], expected_cost: float
+) -> None:
+    catalog = CatalogService()
+    catalog.load_models_payload([{"id": slug, "pricing": prices}])
+    engine = RoutingEngine(config=ORTFConfig(), catalog=catalog, pacer=FreeRPMPacer(18))
+    try:
+        with respx.mock(assert_all_called=False) as mock_router:
+            mock_router.get(url__startswith="https://openrouter.ai/api/v1/models/").mock(
+                return_value=httpx.Response(200, json={"data": {"endpoints": []}})
+            )
+            decision = await engine.route(
+                profile=_make_profile(ComplexityTier.LIGHT),
+                security_report=SecurityReport(),
+                quota=KeyQuotaState(credit_remaining=0.0 if slug.endswith(":free") else 5.0),
+                requested_model="ortf/free-only" if slug.endswith(":free") else "ortf/fast",
+                requested_max_tokens=100,
+                acquire_pacer=False,
+            )
+        assert decision.primary_model == slug
+        assert decision.estimated_cost_usd == pytest.approx(expected_cost)
+    finally:
+        await catalog.close()

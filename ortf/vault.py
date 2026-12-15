@@ -28,6 +28,10 @@ KEYRING_SERVICE = "openrouter-token-factory"
 KEYRING_USERNAME = "openrouter_api_key"
 PBKDF2_ITERATIONS = 480_000
 VAULT_FORMAT_VERSION = 2
+VAULT_CIPHER = "aes-256-gcm"
+VAULT_KDF = "pbkdf2-sha256"
+VAULT_MIN_ITERATIONS = 100_000
+VAULT_MAX_ITERATIONS = 10_000_000
 
 
 class VaultError(Exception):
@@ -106,8 +110,8 @@ def store_master_api_key(
     ciphertext = AESGCM(key_256).encrypt(nonce, api_key.strip().encode("utf-8"), b"ortf-vault-v2")
     envelope = {
         "version": VAULT_FORMAT_VERSION,
-        "cipher": "aes-256-gcm",
-        "kdf": "pbkdf2-sha256",
+        "cipher": VAULT_CIPHER,
+        "kdf": VAULT_KDF,
         "iterations": PBKDF2_ITERATIONS,
         "salt": base64.urlsafe_b64encode(salt).decode("ascii"),
         "nonce": base64.urlsafe_b64encode(nonce).decode("ascii"),
@@ -149,10 +153,18 @@ def load_master_api_key(
             doc = json.loads(stripped.decode("utf-8"))
             if int(doc.get("version", 0)) != VAULT_FORMAT_VERSION:
                 raise VaultError(f"Unsupported vault format version: {doc.get('version')}")
+            if doc.get("cipher") != VAULT_CIPHER:
+                raise VaultError("Unsupported vault cipher.")
+            if doc.get("kdf") != VAULT_KDF:
+                raise VaultError("Unsupported vault KDF.")
+            iterations = doc.get("iterations")
+            if not isinstance(iterations, int) or not (
+                VAULT_MIN_ITERATIONS <= iterations <= VAULT_MAX_ITERATIONS
+            ):
+                raise VaultError("Invalid vault iteration count.")
             salt = base64.urlsafe_b64decode(doc["salt"])
             nonce = base64.urlsafe_b64decode(doc["nonce"])
             ciphertext = base64.urlsafe_b64decode(doc["ciphertext"])
-            iterations = int(doc.get("iterations", PBKDF2_ITERATIONS))
             key_256 = _derive_raw_key(secret, salt, iterations)
             plaintext = AESGCM(key_256).decrypt(nonce, ciphertext, b"ortf-vault-v2")
             return plaintext.decode("utf-8").strip()

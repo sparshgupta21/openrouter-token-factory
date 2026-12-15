@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import keyring
 import pytest
 from keyring.errors import NoKeyringError
 
+from ortf import vault
 from ortf.db import DatabaseManager
 from ortf.models import ORTFError, PIIAction, RoutingMode
 from ortf.vault import (
@@ -65,6 +67,40 @@ def test_aes_file_vault_fallback_when_no_keyring(
     monkeypatch.setenv("ORTF_MASTER_PASSPHRASE", "wrong-passphrase")
     with pytest.raises(VaultError):
         load_master_api_key(ortf_home=ortf_home)
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("cipher", "unknown", "Unsupported vault cipher"),
+        ("kdf", "unknown", "Unsupported vault KDF"),
+        ("iterations", 99_999, "Invalid vault iteration count"),
+        ("iterations", 10_000_001, "Invalid vault iteration count"),
+        ("iterations", 480_000.5, "Invalid vault iteration count"),
+    ],
+)
+def test_v2_vault_validates_metadata_before_key_derivation(
+    ortf_home: Path, monkeypatch: pytest.MonkeyPatch, field: str, value: object, message: str
+) -> None:
+    monkeypatch.setenv("ORTF_USE_FILE_VAULT", "1")
+    envelope = {
+        "version": 2,
+        "cipher": "aes-256-gcm",
+        "kdf": "pbkdf2-sha256",
+        "iterations": 480_000,
+        "salt": "",
+        "nonce": "",
+        "ciphertext": "",
+        field: value,
+    }
+    (ortf_home / "vault.enc").write_text(json.dumps(envelope), encoding="utf-8")
+
+    def unexpected_derivation(*args: object) -> bytes:
+        pytest.fail("Invalid vault metadata reached key derivation")
+
+    monkeypatch.setattr(vault, "_derive_raw_key", unexpected_derivation)
+    with pytest.raises(VaultError, match=message):
+        load_master_api_key(ortf_home=ortf_home, passphrase="test-passphrase")
 
 
 @pytest.mark.asyncio
