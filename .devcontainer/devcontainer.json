@@ -1,0 +1,24 @@
+{
+  "name": "OpenRouter Token Factory (ortf)",
+  "image": "mcr.microsoft.com/devcontainers/python:3.11",
+  "features": {
+    "ghcr.io/devcontainers/features/git:1": {}
+  },
+  "forwardPorts": [8787],
+  "portsAttributes": {
+    "8787": {
+      "label": "ORTF Chat UI & Usage Dashboard",
+      "onAutoForward": "openBrowser"
+    }
+  },
+  "postCreateCommand": "pip install -e .",
+  "postStartCommand": "bash -lc 'if [ ! -f \"$HOME/.ortf/config.yaml\" ] && [ -n \"$OPENROUTER_API_KEY\" ]; then ortf init --api-key \"$OPENROUTER_API_KEY\"; fi; echo \"Run: ortf serve (or ./scripts/launch.sh) to start the proxy and open http://127.0.0.1:8787/chat\"'",
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "github.copilot-chat",
+        "ms-python.python"
+      ]
+    }
+  }
+}

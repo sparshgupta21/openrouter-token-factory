@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import platform
 import shutil
@@ -480,12 +481,114 @@ def simulate(
     console.print(table)
 
 
+def _vscode_user_dir() -> Path:
+    env_dir = os.environ.get("ORTF_VSCODE_USER_DIR")
+    if env_dir:
+        return Path(env_dir).expanduser()
+    system = platform.system().lower()
+    if system == "windows":
+        appdata = Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming"))
+        return appdata / "Code" / "User"
+    if system == "darwin":
+        return Path.home() / "Library" / "Application Support" / "Code" / "User"
+    return Path.home() / ".config" / "Code" / "User"
+
+
+def _build_vscode_group(base_url: str, token: str) -> dict:
+    chat_url = f"{base_url}/chat/completions"
+    headers = {"Authorization": f"Bearer {token}"}
+    return {
+        "name": "OpenRouter Token Factory",
+        "vendor": "customendpoint",
+        "apiKey": token,
+        "apiType": "chat-completions",
+        "models": [
+            {
+                "id": "ortf/auto",
+                "name": "ORTF Auto (Free + Smart Paid)",
+                "url": chat_url,
+                "toolCalling": True,
+                "vision": True,
+                "maxInputTokens": 128000,
+                "maxOutputTokens": 8192,
+                "requestHeaders": headers,
+            },
+            {
+                "id": "ortf/free-only",
+                "name": "ORTF Free Only (18 RPM Paced)",
+                "url": chat_url,
+                "toolCalling": True,
+                "vision": False,
+                "maxInputTokens": 128000,
+                "maxOutputTokens": 8192,
+                "requestHeaders": headers,
+            },
+            {
+                "id": "ortf/paid",
+                "name": "ORTF Paid (:floor Cheapest)",
+                "url": chat_url,
+                "toolCalling": True,
+                "vision": True,
+                "maxInputTokens": 128000,
+                "maxOutputTokens": 8192,
+                "requestHeaders": headers,
+            },
+            {
+                "id": "ortf/secure-zdr",
+                "name": "ORTF Secure ZDR (Zero Retention + PII Redact)",
+                "url": chat_url,
+                "toolCalling": True,
+                "vision": False,
+                "maxInputTokens": 128000,
+                "maxOutputTokens": 8192,
+                "requestHeaders": headers,
+            },
+            {
+                "id": "ortf/fast",
+                "name": "ORTF Fast (Low Latency SLA)",
+                "url": chat_url,
+                "toolCalling": True,
+                "vision": True,
+                "maxInputTokens": 128000,
+                "maxOutputTokens": 8192,
+                "requestHeaders": headers,
+            },
+        ],
+    }
+
+
+def _apply_vscode_chat_models(base_url: str, token: str) -> Path:
+    target = _vscode_user_dir() / "chatLanguageModels.json"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    existing: list = []
+    if target.exists():
+        raw = target.read_text(encoding="utf-8").strip()
+        if raw:
+            parsed = json.loads(raw)
+            if isinstance(parsed, list):
+                existing = [
+                    item
+                    for item in parsed
+                    if not (isinstance(item, dict) and item.get("name") == "OpenRouter Token Factory")
+                ]
+    existing.append(_build_vscode_group(base_url, token))
+    target.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
+    return target
+
+
 @app.command()
 def setup(
     target: str = typer.Argument(
         ...,
         help="Target IDE or SDK: vscode, cursor, cline, continue, node",
     ),
+    apply: Annotated[
+        bool,
+        typer.Option(
+            "--apply",
+            help="Automatically write the VS Code chatLanguageModels.json config (vscode only).",
+        ),
+    ] = False,
 ) -> None:
     """Generate a scoped client token and ready-to-paste config for an IDE or SDK."""
     normalized = target.strip().lower()
@@ -517,6 +620,12 @@ def setup(
     token = asyncio.run(_mint())
 
     if normalized == "vscode":
+        if apply:
+            written_path = _apply_vscode_chat_models(base_url, token)
+            console.print(
+                f"[green]Updated VS Code config[/green] at [bold]{written_path}[/bold] "
+                "with all 5 `ortf/*` models. Run `Developer: Reload Window` in VS Code."
+            )
         snippet = (
             "1. Open VS Code Command Palette (Ctrl+Shift+P) -> 'Chat: Manage Language Models' -> Add Models -> Custom Endpoint.\n"
             f"   Or edit %APPDATA%\\Code\\User\\chatLanguageModels.json (Windows) / ~/.config/Code/User/chatLanguageModels.json (Linux).\n"

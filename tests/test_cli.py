@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import httpx
@@ -70,3 +71,26 @@ def test_cli_help_simulate_token_and_setup(ortf_home: Path) -> None:
     assert res_setup.exit_code == 0
     assert "127.0.0.1:8787/v1" in res_setup.stdout
     assert "ortf_local_" in res_setup.stdout
+
+
+def test_cli_setup_vscode_apply_merges_preserving_existing(
+    ortf_home: Path,
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    vscode_user = tmp_path / "Code" / "User"
+    vscode_user.mkdir(parents=True, exist_ok=True)
+    existing_file = vscode_user / "chatLanguageModels.json"
+    existing_file.write_text(json.dumps([{"name": "Google", "vendor": "gemini"}]), encoding="utf-8")
+    monkeypatch.setenv("ORTF_VSCODE_USER_DIR", str(vscode_user))
+
+    res = runner.invoke(app, ["setup", "vscode", "--apply"])
+    assert res.exit_code == 0
+    data = json.loads(existing_file.read_text(encoding="utf-8"))
+    names = [d["name"] for d in data]
+    assert "Google" in names
+    assert "OpenRouter Token Factory" in names
+    ortf_group = next(d for d in data if d["name"] == "OpenRouter Token Factory")
+    assert ortf_group["vendor"] == "customendpoint"
+    assert len(ortf_group["models"]) == 5
+    assert ortf_group["models"][0]["requestHeaders"]["Authorization"].startswith("Bearer ortf_local_")

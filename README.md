@@ -41,26 +41,41 @@ A local-first, OpenAI-compatible LLM routing proxy, CLI, and Python SDK engineer
 
 ---
 
-## Quickstart
+## Quickstart & Automated Launch
 
-### 1. Install
+> **New to `ortf`?** Read the full **[User & Launch Guide](docs/USER_GUIDE.md)** for a breakdown of benefits, GitHub Codespaces 1-click browser launch, and automated VS Code setup.
+
+### 1. One-Command Automated Launch (Recommended)
+- **Windows (PowerShell):**
+  ```powershell
+  git clone https://github.com/sparshgupta21/openrouter-token-factory.git
+  cd openrouter-token-factory
+  .\scripts\launch.ps1 -SetupVSCode
+  ```
+- **macOS / Linux:**
+  ```bash
+  git clone https://github.com/sparshgupta21/openrouter-token-factory.git
+  cd openrouter-token-factory
+  chmod +x scripts/launch.sh
+  ./scripts/launch.sh --setup-vscode
+  ```
+- **GitHub Codespaces (Browser IDE):** Click **Code → Codespaces → Create codespace on main** (uses [`.devcontainer/devcontainer.json`](.devcontainer/devcontainer.json); store `OPENROUTER_API_KEY` privately in **GitHub Settings → Codespaces → Secrets**).
+
+### 2. Manual Install & Launch
 ```bash
 git clone https://github.com/sparshgupta21/openrouter-token-factory.git
 cd openrouter-token-factory
 python -m venv .venv
 # Linux/macOS: source .venv/bin/activate
 # Windows:     .venv\Scripts\activate
-pip install -e ".[dev]"
-```
-
-### 2. Initialize & Start the Proxy + Web Chat UI
-```bash
+pip install -e .
 ortf init
+ortf setup vscode --apply
 ortf serve
 ```
-Then open **`http://127.0.0.1:8787/`** in your browser for the built-in **Usage Dashboard** and **Chat Playground** (`/chat`) — paste your `ortf_local_...` client token into the Chat tab to chat with live streaming and see model/tier/savings telemetry per reply.
+Then open **`http://127.0.0.1:8787/`** in your browser for the built-in **Usage & Quota Dashboard** and **Chat Playground** (`/chat`), or reload VS Code (`Developer: Reload Window`) and select **`ORTF Free Only`** / **`ORTF Auto`** in Chat.
 
-> **Security Note for GitHub Users:** Never commit your `sk-or-v1-...` OpenRouter API key to a public GitHub repository. Always store it locally via `ortf init` (OS keyring / AES-256 vault) or pass `OPENROUTER_API_KEY` via environment variables / encrypted GitHub Secrets.
+> **Security Note for GitHub Users:** Never commit your `sk-or-v1-...` OpenRouter API key to a public GitHub repository. Always store it locally via `ortf init` (OS keyring / AES-256 vault) or pass `OPENROUTER_API_KEY` via environment variables / encrypted GitHub Codespaces Secrets.
 
 ### 3. Monitor Live Savings
 ```bash
