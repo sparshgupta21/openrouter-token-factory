@@ -30,6 +30,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with fallback, the daily budget as an estimate-based reservation rather than a hard cap
   on billed spend, and the local response cache's on-disk storage.
 
+### Security
+
+- `ortf/secure-zdr` applies redaction as a floor and keeps a `block` policy instead of
+  downgrading it.
+- ZDR-required requests only reach a secondary provider marked private; otherwise they use
+  the OpenRouter ZDR path or fail with a clear error.
+- Streamed responses always close the upstream stream, record usage and release the budget
+  reservation, including on client disconnect; `:free` to paid fallbacks are billed at the
+  served model's reported cost.
+- Catalog models with missing prices are budgeted at the baseline rate instead of `$0`.
+- Remote `/v1/ortf/stats` callers see only their own token's data; the local dashboard is
+  unchanged.
+- SSE failover waits for content, tool, reasoning or refusal output before committing,
+  and retries (streaming and non-streaming) skip failed candidates.
+- The v2 vault reader validates cipher and KDF labels and bounds the PBKDF2 iteration
+  count before deriving a key.
+
 ## [0.1.0] - 2026-12-15
 
 Initial implementation.
