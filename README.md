@@ -165,14 +165,6 @@ docker compose up -d --build
 
 ---
 
-## Testing
-
-```bash
-pytest -v
-```
-
----
-
 ## Development
 
 ```bash
