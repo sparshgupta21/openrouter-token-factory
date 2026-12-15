@@ -536,7 +536,10 @@ def setup(
             '      "toolCalling": true,\n'
             '      "vision": true,\n'
             '      "maxInputTokens": 128000,\n'
-            '      "maxOutputTokens": 8192\n'
+            '      "maxOutputTokens": 8192,\n'
+            '      "requestHeaders": {\n'
+            f'        "Authorization": "Bearer {token}"\n'
+            "      }\n"
             "    }\n"
             "  ]\n"
             "}"
