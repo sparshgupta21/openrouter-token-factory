@@ -1,0 +1,17 @@
+services:
+  ortf:
+    build: .
+    container_name: openrouter-token-factory
+    ports:
+      - "127.0.0.1:8787:8787"
+    environment:
+      - ORTF_HOME=/data/.ortf
+      - ORTF_USE_FILE_VAULT=1
+      - ORTF_MASTER_PASSPHRASE=${ORTF_MASTER_PASSPHRASE:-change-me-in-production}
+      - OPENROUTER_API_KEY=${OPENROUTER_API_KEY:-}
+    volumes:
+      - ortf_data:/data/.ortf
+    restart: unless-stopped
+
+volumes:
+  ortf_data:

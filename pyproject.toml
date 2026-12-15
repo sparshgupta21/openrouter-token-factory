@@ -1,0 +1,66 @@
+[build-system]
+requires = ["setuptools>=69.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "openrouter-token-factory"
+version = "0.1.0"
+description = "Local-first OpenAI-compatible LLM routing proxy, CLI, and Python SDK for OpenRouter"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+authors = [
+  { name = "Sparsh Gupta" }
+]
+keywords = ["openrouter", "llm", "proxy", "router", "openai", "fastapi", "cli"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Software Development :: Libraries :: Python Modules",
+]
+
+dependencies = [
+  "fastapi>=0.115.0",
+  "uvicorn[standard]>=0.30.0",
+  "httpx[http2]>=0.27.0",
+  "pydantic>=2.8.0",
+  "pydantic-settings>=2.4.0",
+  "pyyaml>=6.0.1",
+  "aiosqlite>=0.20.0",
+  "tiktoken>=0.7.0",
+  "keyring>=25.2.0",
+  "cryptography>=43.0.0",
+  "typer>=0.12.5",
+  "rich>=13.8.0",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.3.0",
+  "pytest-asyncio>=0.24.0",
+  "respx>=0.21.1",
+  "ruff>=0.6.0",
+]
+
+[project.scripts]
+ortf = "ortf.cli:app"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["ortf*"]
+
+[tool.setuptools.package-data]
+ortf = ["../config/*.yaml"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100

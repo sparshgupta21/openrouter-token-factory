@@ -1,0 +1,148 @@
+# OpenRouter Token Factory (`ortf`)
+
+A local-first, OpenAI-compatible LLM routing proxy, CLI, and Python SDK engineered for **OpenRouter** (with extensible adapters for **Ollama**, **Groq**, **Together AI**, and **Fireworks AI**).
+
+`ortf` sits transparently at `http://127.0.0.1:8787/v1` between your IDE or AI SDK (**VS Code Copilot BYOK, Cursor, Cline, Continue, Node.js, Python, LangChain**) and OpenRouter—dramatically reducing spend and preventing `:free` rate-limit exhaustion without sacrificing uptime, latency, or privacy.
+
+---
+
+## Architecture
+
+```text
+  IDE / SDK (VS Code, Cursor, Cline, Continue, Python, Node.js)
+        │  Authorization: Bearer ortf_local_...
+        │  Model: ortf/auto | ortf/free-only | ortf/paid | ortf/secure-zdr | ortf/fast
+        ▼
+┌──────────────────────────────────────────────────────────────────────┐
+│                   ortf FastAPI Proxy (127.0.0.1:8787)                │
+│                                                                      │
+│  1. Scoped Token Auth & Daily USD Budget Guard   (ortf/vault.py)     │
+│  2. 3-Layer PII / Secret / Injection Firewall    (ortf/security.py)  │
+│  3. Code-Safe Compaction & History Windowing     (ortf/compressor.py)│
+│  4. Intent, Capability & SLA Profiler            (ortf/profiler.py)  │
+│  5. Exact SHA-256 + Jaccard SQLite Cache         (ortf/cache.py)     │
+│  6. Live Catalog + 18-RPM Pacer + CircuitBreaker (ortf/health.py)    │
+│  7. Mode-Aware Router & Pre-Token SSE Failover   (ortf/router.py)    │
+└──────────────────────────────────────────────────────────────────────┘
+        │  Master key from OS Keyring / AES-256 Vault
+        ▼
+  OpenRouter API (/models, /endpoints, /key, /chat/completions)
+```
+
+---
+
+## Key Features
+
+- **Dual `$0` Free & Paid Intelligence:** Dynamically discovers and partitions `:free` models into `free-light`, `free-workhorse`, and `free-heavy` (never hardcoding model slugs), paces `:free` calls at `18 RPM` below OpenRouter's `20 RPM` limit, harvests free quota for simple prompts in `auto` mode, and appends `:floor` for lowest-price paid routing.
+- **Credit-Cliff Downshifting:** Automatically caps complexity at `workhorse` when your OpenRouter balance drops below `$1.00`.
+- **Uptime & Pre-First-Token Failover:** Filters endpoints with `< 98.0%` 30-minute uptime, quarantines flaky routes via a SQLite-persisted circuit breaker, maintains KV-cache session stickiness, and fails over pre-first-token `429/502/503/504` or `12s` TTFT timeouts on SSE streams.
+- **Zero-Trust Security & PII Guardrails:** Stores your master OpenRouter key in the OS keyring (with PBKDF2 + Fernet AES-256 fallback), issues scoped `ortf_local_...` client tokens with daily USD ceilings, detects API keys/JWTs/PII/Luhn credit cards/high-entropy secrets, and supports `auto_upgrade_zdr`, `redact_local` (with response re-hydration), or `block`.
+- **Zero-Prompt Persistence:** Raw prompts and completions are never written to logs or the request ledger.
+
+---
+
+## Quickstart
+
+### 1. Install
+```bash
+git clone https://github.com/sparshgupta21/openrouter-token-factory.git
+cd openrouter-token-factory
+python -m venv .venv
+# Linux/macOS: source .venv/bin/activate
+# Windows:     .venv\Scripts\activate
+pip install -e ".[dev]"
+```
+
+### 2. Initialize & Start the Proxy
+```bash
+ortf init
+ortf serve
+```
+
+### 3. Monitor Live Savings
+```bash
+ortf top
+```
+
+### 4. Simulate Routing Offline
+```bash
+ortf simulate "Architect a multi-tenant RBAC service" --mode free-only
+```
+
+---
+
+## Virtual Models & Modes
+
+Use these virtual model IDs (exposed on `GET /v1/models`) or pass the `X-ORTF-Mode` header:
+
+| Virtual Model | Behavior |
+| :--- | :--- |
+| `ortf/auto` | Harvests `:free` models for `nano`/`light` prompts, routes complex/tool prompts to `:floor` paid models, upgrades to ZDR on PII, and downshifts below `$1.00` balance. |
+| `ortf/free-only` | Uses `:free` models only (`free-light` / `free-workhorse` / `free-heavy` -> `openrouter/free`), enforces `18 RPM` pacing, and forces local PII redaction. |
+| `ortf/paid` | Excludes `:free` models and routes to healthy `>= 98%` uptime paid models with `:floor` price sorting. |
+| `ortf/secure-zdr` | Paid models only with `zdr: true`, `data_collection: "deny"`, and mandatory local PII redaction/re-hydration. |
+| `ortf/fast` | Injects latency/throughput SLA sorting (`p90 <= 1.2s`, `p50 >= 60 tok/s`). |
+
+---
+
+## IDE & SDK Integration
+
+Generate a scoped token and ready-to-paste configuration in one command:
+
+```bash
+ortf setup vscode
+ortf setup cursor
+ortf setup cline
+ortf setup continue
+ortf setup node
+```
+
+### Python (`openai` SDK)
+```python
+from openai import OpenAI
+
+client = OpenAI(
+    base_url="http://127.0.0.1:8787/v1",
+    api_key="ortf_local_...",
+)
+
+resp = client.chat.completions.create(
+    model="ortf/auto",
+    messages=[{"role": "user", "content": "Explain WAL mode in SQLite concisely."}],
+)
+print(resp.choices[0].message.content)
+```
+
+---
+
+## Security Model
+
+1. **Master Key Isolation:** Local tools never see your real `sk-or-v1-...` OpenRouter key. Clients receive scoped `ortf_local_<32-hex>` tokens verified via salted SHA-256 and constant-time `hmac.compare_digest`.
+2. **Three-Layer Outbound Firewall:**
+   - **Layer 1:** Detects cloud keys (`AKIA...`, `sk-or-v1-...`, `ghp_...`, `AIza...`, `xoxb-...`), private keys, JWTs, `.env` secrets, high-entropy strings, emails, phones, SSN, PAN, Aadhaar, and Luhn-validated credit cards.
+   - **Layer 2:** Enforces `auto_upgrade_zdr`, `redact_local` (`[ORTF_SEC_N]` placeholders restored in output), or `block` (`HTTP 400`).
+   - **Layer 3:** Flags indirect prompt injections and strips markdown image exfiltration beacons (`![...](https://...?...)`).
+
+---
+
+## Docker Deployment
+
+```bash
+export ORTF_MASTER_PASSPHRASE="your-strong-passphrase"
+export OPENROUTER_API_KEY="sk-or-v1-..."
+docker compose up -d --build
+```
+
+---
+
+## Testing
+
+```bash
+pytest -v
+```
+
+---
+
+## License
+
+MIT License — see [LICENSE](LICENSE).
