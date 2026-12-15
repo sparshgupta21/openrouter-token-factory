@@ -4,11 +4,38 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import httpx
+import respx
 from typer.testing import CliRunner
 
 from ortf.cli import app
 
 runner = CliRunner()
+
+
+def test_cli_init_with_api_key_flag(
+    ortf_home: Path,
+    mock_keyring: dict[tuple[str, str], str],
+    monkeypatch,
+) -> None:
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    with respx.mock(assert_all_called=False) as mock_router:
+        mock_router.get("https://openrouter.ai/api/v1/key").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "limit_remaining": 0.0,
+                        "free_model_daily_requests": {"remaining": 50, "limit": 50},
+                    }
+                },
+            )
+        )
+        res = runner.invoke(app, ["init", "--api-key", "sk-or-v1-cli-test"])
+    assert res.exit_code == 0
+    assert "OpenRouter Key Verified" in res.stdout
+    assert "ortf_local_" in res.stdout
+    assert (ortf_home / "config.yaml").exists()
 
 
 def test_cli_help_simulate_token_and_setup(ortf_home: Path) -> None:

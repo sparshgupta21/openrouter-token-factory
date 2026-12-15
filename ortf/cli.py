@@ -61,32 +61,53 @@ def version() -> None:
 
 @app.command()
 def init(
-    skip_key: bool = typer.Option(
-        False,
-        "--skip-key",
-        help="Skip OpenRouter API key entry (e.g. for local Ollama-only usage).",
-    ),
+    skip_key: Annotated[
+        bool,
+        typer.Option(
+            "--skip-key",
+            help="Skip OpenRouter API key entry (e.g. for local Ollama-only usage).",
+        ),
+    ] = False,
+    api_key: Annotated[
+        str | None,
+        typer.Option(
+            "--api-key",
+            envvar="OPENROUTER_API_KEY",
+            help="OpenRouter API key (or set OPENROUTER_API_KEY env var).",
+        ),
+    ] = None,
+    show_input: Annotated[
+        bool,
+        typer.Option(
+            "--show-input",
+            help="Show key characters while typing/pasting if your terminal blocks hidden paste.",
+        ),
+    ] = False,
 ) -> None:
     """Initialize `~/.ortf/`, validate and store your OpenRouter key, and create a local token."""
     cfg = load_config()
     pcfg = load_providers_config()
     or_base = pcfg.providers["openrouter"].base_url if "openrouter" in pcfg.providers else "https://openrouter.ai/api/v1"
 
-    api_key = ""
-    if not skip_key:
-        api_key = typer.prompt(
+    resolved_key = "" if skip_key else (api_key or "").strip()
+    if not skip_key and not resolved_key:
+        if not show_input:
+            console.print(
+                "[dim]Tip: Input is hidden (no asterisks appear). Right-click or Shift+Insert pastes on Windows, or re-run with --show-input or --api-key.[/dim]"
+            )
+        resolved_key = typer.prompt(
             "Enter your OpenRouter API key (leave blank to skip for local Ollama only)",
             default="",
-            hide_input=True,
+            hide_input=not show_input,
             show_default=False,
         ).strip()
 
     recommended_mode = RoutingMode.AUTO
-    if api_key:
+    if resolved_key:
         async def _validate_and_store() -> KeyQuotaState:
             cat = CatalogService(base_url=or_base, health_config=cfg.health)
             try:
-                return await cat.sync_key_quota(api_key, force=True)
+                return await cat.sync_key_quota(resolved_key, force=True)
             finally:
                 await cat.close()
 
@@ -114,13 +135,13 @@ def init(
             raise typer.Exit(code=1)
 
         try:
-            backend = store_master_api_key(api_key)
+            backend = store_master_api_key(resolved_key)
         except VaultError:
             passphrase = typer.prompt(
                 "OS keyring unavailable. Enter passphrase for AES-256 vault (~/.ortf/vault.enc)",
-                hide_input=True,
+                hide_input=not show_input,
             )
-            backend = store_master_api_key(api_key, passphrase=passphrase)
+            backend = store_master_api_key(resolved_key, passphrase=passphrase)
         console.print(f"Master API key stored safely in [bold]{backend}[/bold] vault.")
     else:
         console.print("[yellow]Skipped OpenRouter API key (local/offline mode).[/yellow]")
