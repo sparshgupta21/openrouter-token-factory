@@ -76,8 +76,12 @@ async def test_proxy_models_auth_completion_cache_and_stats(
                 json={"data": {"limit_remaining": 10.0, "free_model_daily_requests": {"remaining": 45, "limit": 50}}},
             )
         )
-        completion_route = mock_router.post("https://openrouter.ai/api/v1/chat/completions").mock(
-            return_value=httpx.Response(
+        def inspect_and_reply(request: httpx.Request) -> httpx.Response:
+            sent = json.loads(request.content.decode("utf-8"))
+            # OpenRouter rejects combining meta-routers (`openrouter/free`) with other models in `models`
+            assert "openrouter/free" not in sent.get("models", [])
+            assert "openrouter/auto" not in sent.get("models", [])
+            return httpx.Response(
                 200,
                 json={
                     "id": "chatcmpl-123",
@@ -93,6 +97,9 @@ async def test_proxy_models_auth_completion_cache_and_stats(
                     "usage": {"prompt_tokens": 12, "completion_tokens": 5, "total_tokens": 17},
                 },
             )
+
+        completion_route = mock_router.post("https://openrouter.ai/api/v1/chat/completions").mock(
+            side_effect=inspect_and_reply
         )
 
         async with app.router.lifespan_context(app):

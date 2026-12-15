@@ -14,6 +14,7 @@ from ortf.health import CircuitBreaker
 from ortf.models import ORTFError, RouteDecision
 
 RETRYABLE_STATUS_CODES = {429, 502, 503, 504}
+META_ROUTER_MODELS = {"openrouter/free", "openrouter/auto"}
 
 
 class OpenRouterAdapter(ProviderAdapter):
@@ -74,8 +75,15 @@ class OpenRouterAdapter(ProviderAdapter):
         body = dict(payload)
         selected_model = model_override or decision.primary_model
         body["model"] = selected_model
-        if decision.fallback_models:
-            body["models"] = decision.fallback_models
+        body.pop("models", None)
+        if selected_model not in META_ROUTER_MODELS and decision.fallback_models:
+            concrete_fallbacks = [
+                m for m in decision.fallback_models if m not in META_ROUTER_MODELS
+            ]
+            if len(concrete_fallbacks) > 1 or (
+                concrete_fallbacks and concrete_fallbacks[0] != selected_model
+            ):
+                body["models"] = concrete_fallbacks[:3]
         if decision.provider_preferences:
             body["provider"] = decision.provider_preferences
         body["max_tokens"] = payload.get("max_tokens") or decision.max_tokens
