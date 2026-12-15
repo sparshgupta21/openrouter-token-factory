@@ -146,7 +146,7 @@ def init(
             backend = store_master_api_key(resolved_key)
         except VaultError:
             passphrase = typer.prompt(
-                "OS keyring unavailable. Enter passphrase for AES-256 vault (~/.ortf/vault.enc)",
+                "OS keyring unavailable. Enter passphrase for encrypted vault (~/.ortf/vault.enc)",
                 hide_input=not show_input,
             )
             backend = store_master_api_key(resolved_key, passphrase=passphrase)
