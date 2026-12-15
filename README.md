@@ -53,11 +53,14 @@ python -m venv .venv
 pip install -e ".[dev]"
 ```
 
-### 2. Initialize & Start the Proxy
+### 2. Initialize & Start the Proxy + Web Chat UI
 ```bash
 ortf init
 ortf serve
 ```
+Then open **`http://127.0.0.1:8787/`** in your browser for the built-in **Usage Dashboard** and **Chat Playground** (`/chat`) — paste your `ortf_local_...` client token into the Chat tab to chat with live streaming and see model/tier/savings telemetry per reply.
+
+> **Security Note for GitHub Users:** Never commit your `sk-or-v1-...` OpenRouter API key to a public GitHub repository. Always store it locally via `ortf init` (OS keyring / AES-256 vault) or pass `OPENROUTER_API_KEY` via environment variables / encrypted GitHub Secrets.
 
 ### 3. Monitor Live Savings
 ```bash

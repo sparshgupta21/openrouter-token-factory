@@ -231,6 +231,7 @@ def create_app(
 
     @fastapi_app.get("/", response_class=HTMLResponse)
     @fastapi_app.get("/dashboard", response_class=HTMLResponse)
+    @fastapi_app.get("/chat", response_class=HTMLResponse)
     async def dashboard() -> HTMLResponse:
         return HTMLResponse(content=DASHBOARD_HTML)
 
