@@ -518,17 +518,25 @@ def setup(
 
     if normalized == "vscode":
         snippet = (
-            "1. Open VS Code Copilot Chat -> Manage Models -> Add OpenAI-Compatible Endpoint.\n"
-            f"2. Base URL: {base_url}\n"
-            f"3. API Key: {token}\n"
-            '4. Add model IDs: "ortf/auto", "ortf/free-only", "ortf/secure-zdr"\n\n'
-            "Optional settings.json snippet:\n"
+            "1. Open VS Code Command Palette (Ctrl+Shift+P) -> 'Chat: Manage Language Models' -> Add Models -> Custom Endpoint.\n"
+            f"   Or edit %APPDATA%\\Code\\User\\chatLanguageModels.json (Windows) / ~/.config/Code/User/chatLanguageModels.json (Linux).\n"
+            f"2. Endpoint URL: {base_url}/chat/completions\n"
+            f"3. API Key: {token}\n\n"
+            "chatLanguageModels.json entry:\n"
             "{\n"
-            '  "github.copilot.chat.byok.customOpenAIEndpoints": [\n'
-            "    {\n"
-            '      "name": "OpenRouter Token Factory",\n'
-            f'      "url": "{base_url}",\n'
-            '      "model": "ortf/auto"\n'
+            '  "name": "OpenRouter Token Factory",\n'
+            '  "vendor": "customendpoint",\n'
+            f'  "apiKey": "{token}",\n'
+            '  "apiType": "chat-completions",\n'
+            '  "models": [\n'
+            '    {\n'
+            '      "id": "ortf/auto",\n'
+            '      "name": "ORTF Auto (Free + Smart Paid)",\n'
+            f'      "url": "{base_url}/chat/completions",\n'
+            '      "toolCalling": true,\n'
+            '      "vision": true,\n'
+            '      "maxInputTokens": 128000,\n'
+            '      "maxOutputTokens": 8192\n'
             "    }\n"
             "  ]\n"
             "}"
