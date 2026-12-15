@@ -303,9 +303,11 @@ async def test_router_clamps_max_tokens_to_model_context() -> None:
 
 
 @pytest.mark.asyncio
-async def test_fast_mode_respects_zdr_and_worst_case_cost_includes_paid_fallbacks() -> None:
+async def test_fast_mode_respects_zdr_and_worst_case_cost_includes_paid_fallbacks(
+    sample_catalog: CatalogService,
+) -> None:
     cfg = ORTFConfig()
-    cat = _sample_catalog()
+    cat = sample_catalog
     cat.load_models_payload(
         [
             *[m.model_dump() for m in cat.models],
