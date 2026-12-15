@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import importlib.resources
+import json
 import os
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, SecretStr, TypeAdapter, ValidationError
 
 from ortf.models import PIIAction, RoutingMode
 
@@ -121,14 +123,81 @@ class ProviderEntryConfig(BaseModel):
     referer: str | None = None
     app_title: str | None = None
     api_key_env: str = ""
+    api_key: SecretStr | None = Field(default=None, exclude=True, repr=False)
     default_model: str | None = None
     tier_mapping: dict[str, str] = Field(default_factory=dict)
     is_private_local: bool = False
+    fallback_to_openrouter: bool = False
 
 
 class ProvidersConfig(BaseModel):
     primary_provider: str = "openrouter"
     providers: dict[str, ProviderEntryConfig] = Field(default_factory=dict)
+
+
+_ENDPOINT_TIMESTAMP = TypeAdapter(datetime)
+
+
+def _endpoint_start(endpoint: dict[str, Any]) -> float:
+    try:
+        started = _ENDPOINT_TIMESTAMP.validate_python(endpoint.get("started_at"))
+    except ValidationError:
+        return float("-inf")
+    return (started if started.tzinfo else started.replace(tzinfo=UTC)).timestamp()
+
+
+def _read_phantomgpu_endpoint() -> dict[str, str]:
+    override = os.environ.get("PHANTOMGPU_HOME")
+    home = Path(override).expanduser() if override else Path.home() / ".config" / "phantomgpu"
+    try:
+        data = json.loads((home / "endpoints.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+    if isinstance(data, dict) and isinstance(data.get("base_url"), str):
+        endpoint = data
+    else:
+        if isinstance(data, dict):
+            data = data.get("endpoints", data)
+        if not isinstance(data, dict | list):
+            return {}
+        entries = data.values() if isinstance(data, dict) else data
+        endpoint = max(
+            (entry for entry in entries if isinstance(entry, dict) and "base_url" in entry),
+            key=_endpoint_start,
+            default={},
+        )
+    return {name: value.strip() for name, value in endpoint.items() if isinstance(value, str)}
+
+
+def resolve_phantomgpu_config(config: ProvidersConfig) -> ProvidersConfig:
+    """Resolve relay settings for runtime without persisting discovered credentials."""
+    entry = config.providers.get("phantomgpu")
+    if entry is None or not entry.enabled:
+        return config
+
+    base_url = entry.base_url.strip() or os.environ.get("PHANTOMGPU_BASE_URL", "").strip()
+    model = (entry.default_model or "").strip() or os.environ.get("PHANTOMGPU_MODEL", "").strip()
+    key = entry.api_key.get_secret_value().strip() if entry.api_key is not None else ""
+    key = (
+        key
+        or os.environ.get(entry.api_key_env, "").strip()
+        or os.environ.get("PHANTOMGPU_API_KEY", "").strip()
+    )
+    if not (base_url and model and key):
+        endpoint = _read_phantomgpu_endpoint()
+        base_url = base_url or endpoint.get("base_url", "")
+        model = model or endpoint.get("model", "")
+        key = key or endpoint.get("api_key") or endpoint.get("key", "")
+
+    resolved = entry.model_copy(
+        update={
+            "base_url": base_url,
+            "default_model": model or None,
+            "api_key": SecretStr(key) if key else None,
+        }
+    )
+    return config.model_copy(update={"providers": {**config.providers, "phantomgpu": resolved}})
 
 
 def _read_yaml_dict(path: Path) -> dict[str, Any]:

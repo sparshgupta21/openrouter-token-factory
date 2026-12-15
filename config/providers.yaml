@@ -28,3 +28,12 @@ providers:
     tier_mapping:
       nano: "llama-3.1-8b-instant"
       light: "llama-3.1-8b-instant"
+
+  phantomgpu:
+    type: "openai_compat"
+    enabled: false
+    # Relay settings are discovered from PHANTOMGPU_* or endpoints.json when unset.
+    base_url: ""
+    api_key_env: "PHANTOMGPU_API_KEY"
+    is_private_local: false
+    fallback_to_openrouter: false

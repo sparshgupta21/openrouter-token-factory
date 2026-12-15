@@ -1,4 +1,4 @@
-"""Mode-aware routing engine (`auto`, `free-only`, `paid`, `secure-zdr`, `fast`)."""
+"""Mode-aware routing for OpenRouter and secondary providers."""
 
 from __future__ import annotations
 
@@ -31,6 +31,7 @@ VIRTUAL_MODEL_ALIASES: dict[str, RoutingMode] = {
     "ortf/paid": RoutingMode.PAID,
     "ortf/secure-zdr": RoutingMode.SECURE_ZDR,
     "ortf/fast": RoutingMode.FAST,
+    "ortf/phantomgpu": RoutingMode.PHANTOMGPU,
 }
 
 
@@ -128,23 +129,21 @@ class RoutingEngine:
         self.has_openrouter_key = has_openrouter_key
 
     def _select_secondary_provider(
-        self, *, require_private: bool
+        self, *, require_private: bool, provider_name: str | None = None
     ) -> tuple[str, ProviderEntryConfig] | None:
         if self.providers_config is None:
             return None
+        providers = self.providers_config.providers
         primary = self.providers_config.primary_provider
-        if primary != "openrouter":
-            entry = self.providers_config.providers.get(primary)
+        names = [provider_name] if provider_name else list(providers)
+        if provider_name is None and primary != "openrouter" and primary in providers:
+            names.remove(primary)
+            names.insert(0, primary)
+        for name in names:
+            entry = providers.get(name)
             if (
                 entry
                 and entry.enabled
-                and entry.type == "openai_compat"
-                and (entry.is_private_local or not require_private)
-            ):
-                return primary, entry
-        for name, entry in self.providers_config.providers.items():
-            if (
-                entry.enabled
                 and entry.type == "openai_compat"
                 and (entry.is_private_local or not require_private)
             ):
@@ -364,6 +363,7 @@ class RoutingEngine:
         token_record: ClientTokenRecord | None = None,
         requested_max_tokens: int | None = None,
         acquire_pacer: bool = True,
+        openrouter_only: bool = False,
     ) -> RouteDecision:
         """Compute a `RouteDecision` implementing the mode matrix from Section 6.8."""
         mode = self.resolve_mode(
@@ -377,18 +377,20 @@ class RoutingEngine:
             effective_tier.value, 1500
         )
 
-        # Route to enabled secondary OpenAI-compatible provider (e.g. Ollama / Groq)
-        # when configured as primary_provider or when OpenRouter key is absent.
         requires_zdr = security_report.requires_zdr or mode == RoutingMode.SECURE_ZDR
-        use_secondary = (
+        explicit_relay = mode == RoutingMode.PHANTOMGPU
+        use_secondary = explicit_relay or (
             self.providers_config is not None
             and (
                 self.providers_config.primary_provider != "openrouter"
                 or not self.has_openrouter_key
             )
         )
-        if use_secondary:
-            sec = self._select_secondary_provider(require_private=requires_zdr)
+        if use_secondary and not openrouter_only:
+            provider_name = "phantomgpu" if explicit_relay else None
+            sec = self._select_secondary_provider(
+                require_private=requires_zdr, provider_name=provider_name
+            )
             if sec is not None:
                 sec_name, sec_cfg = sec
                 sec_model = (
@@ -410,6 +412,23 @@ class RoutingEngine:
                     ),
                     profile=profile,
                 )
+
+        if explicit_relay:
+            if self._select_secondary_provider(
+                require_private=False, provider_name="phantomgpu"
+            ) is None:
+                raise ORTFError(
+                    503,
+                    "Enable the phantomgpu provider in ORTF's providers.yaml.",
+                    "ortf_configuration_error",
+                    "phantomgpu_disabled",
+                )
+            raise ORTFError(
+                status_code=503,
+                message="ZDR routing through phantomgpu requires `is_private_local: true`.",
+                error_type="ortf_configuration_error",
+                code="zdr_provider_unavailable",
+            )
 
         if requires_zdr and not self.has_openrouter_key:
             raise ORTFError(

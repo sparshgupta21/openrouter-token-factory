@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Optional `ortf/phantomgpu` mode for serving models on your Colab GPU through a local relay, with $0 ORTF accounting and opt-in OpenRouter fallback.
 - CI `compose-config` job that validates `docker-compose.yml`.
 - `VERSION` file as the single source of the package version.
 - `requirements.txt` with exact deployment pins used by the Docker image and CI.

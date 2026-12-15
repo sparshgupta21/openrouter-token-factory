@@ -9,7 +9,7 @@ import time
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, TypeVar
 
 import httpx
 from anyio import CancelScope
@@ -20,6 +20,7 @@ from starlette.types import Receive, Scope, Send
 from ortf import __version__
 from ortf.adapters.openai_compat import OpenAICompatAdapter
 from ortf.adapters.openrouter import OpenRouterAdapter
+from ortf.adapters.phantomgpu import UNAVAILABLE_CODE, PhantomGPUAdapter
 from ortf.cache import PromptCache
 from ortf.catalog import CatalogService
 from ortf.compressor import PromptCompressor, count_text_tokens
@@ -29,11 +30,12 @@ from ortf.config import (
     get_ortf_home,
     load_config,
     load_providers_config,
+    resolve_phantomgpu_config,
 )
 from ortf.dashboard import DASHBOARD_HTML
 from ortf.db import DatabaseManager
 from ortf.health import CircuitBreaker, FreeRPMPacer, SessionStickiness
-from ortf.models import ORTFError, PIIAction, RoutingMode, SecurityReport
+from ortf.models import ORTFError, PIIAction, RouteDecision, RoutingMode, SecurityReport
 from ortf.profiler import IntentProfiler
 from ortf.router import VIRTUAL_MODEL_ALIASES, RoutingEngine
 from ortf.security import SecurityEngine, rehydrate_text
@@ -45,6 +47,7 @@ from ortf.vault import (
 )
 
 logger = logging.getLogger(__name__)
+_DispatchResult = TypeVar("_DispatchResult")
 
 
 @dataclass
@@ -81,7 +84,11 @@ def _compute_actual_cost(
     prompt_tokens: int,
     completion_tokens: int,
     usage: dict[str, Any] | None = None,
+    *,
+    provider_name: str,
 ) -> float:
+    if provider_name == "phantomgpu":
+        return 0.0
     if isinstance(usage, dict):
         for cost_key in ("cost", "total_cost"):
             raw_cost = usage.get(cost_key)
@@ -240,7 +247,7 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         cfg = config or load_config()
-        pcfg = providers_config or load_providers_config()
+        pcfg = resolve_phantomgpu_config(providers_config or load_providers_config())
         or_cfg = pcfg.providers.get("openrouter")
         base_url = or_cfg.base_url if or_cfg else "https://openrouter.ai/api/v1"
 
@@ -291,7 +298,7 @@ def create_app(
             client=upstream_client,
         )
         secondary_adapters: dict[str, OpenAICompatAdapter] = {
-            name: OpenAICompatAdapter(
+            name: (PhantomGPUAdapter if name == "phantomgpu" else OpenAICompatAdapter)(
                 entry,
                 request_timeout_seconds=cfg.server.request_timeout_seconds,
                 client=upstream_client,
@@ -464,7 +471,7 @@ def create_app(
 
         # Sync quota early so $0-balance accounts in `auto` mode know whether ZDR-paid is possible
         try:
-            if state.openrouter_adapter.api_key:
+            if mode != RoutingMode.PHANTOMGPU and state.openrouter_adapter.api_key:
                 await state.catalog.sync_key_quota(state.openrouter_adapter.api_key)
         except httpx.HTTPError as exc:
             logger.debug("Pre-security quota refresh skipped: %s", exc)
@@ -535,13 +542,10 @@ def create_app(
 
         # 6. Check local SQLite prompt cache (non-streaming, low temp, no tools, no sensitive data)
         temperature = working_payload.get("temperature")
-        cache_eligible = (
-            not is_stream
-            and state.cache.is_eligible(
-                temperature=temperature,
-                needs_tools=profile.needs_tools,
-                security_report=sec_report,
-            )
+        cache_eligible = not is_stream and state.cache.is_eligible(
+            temperature=temperature,
+            needs_tools=profile.needs_tools,
+            security_report=sec_report,
         )
         if cache_eligible:
             cached_resp = await state.cache.lookup(
@@ -587,12 +591,18 @@ def create_app(
                 return JSONResponse(content=cached_resp, headers=headers)
 
         # 7. Sync OpenRouter catalog & quota when OpenRouter is configured (best-effort)
-        if state.openrouter_adapter.api_key and state.providers_config.primary_provider == "openrouter":
+        async def _refresh_openrouter() -> None:
+            key = state.openrouter_adapter.api_key
+            if not key:
+                return
             try:
                 await state.catalog.sync_models()
-                await state.catalog.sync_key_quota(state.openrouter_adapter.api_key)
+                await state.catalog.sync_key_quota(key)
             except httpx.HTTPError as exc:
                 logger.debug("Background catalog/quota refresh failed: %s", exc)
+
+        if mode != RoutingMode.PHANTOMGPU and state.providers_config.primary_provider == "openrouter":
+            await _refresh_openrouter()
 
         # 8. Compute RouteDecision
         decision = await state.router.route(
@@ -605,41 +615,51 @@ def create_app(
             requested_max_tokens=working_payload.get("max_tokens"),
         )
 
-        if (
-            decision.estimated_cost_usd > state.config.security.max_single_request_usd
-            and not decision.primary_model.endswith(":free")
-        ):
-            raise ORTFError(
-                status_code=400,
-                message=(
-                    f"Estimated request cost ${decision.estimated_cost_usd:.4f} exceeds "
-                    f"max_single_request_usd (${state.config.security.max_single_request_usd:.2f})."
-                ),
-                error_type="invalid_request_error",
-                code="max_single_request_exceeded",
+        async def _reserve(active_decision: RouteDecision) -> float:
+            if (
+                active_decision.estimated_cost_usd > state.config.security.max_single_request_usd
+                and not active_decision.primary_model.endswith(":free")
+            ):
+                raise ORTFError(
+                    status_code=400,
+                    message=(
+                        f"Estimated request cost ${active_decision.estimated_cost_usd:.4f} exceeds "
+                        f"max_single_request_usd (${state.config.security.max_single_request_usd:.2f})."
+                    ),
+                    error_type="invalid_request_error",
+                    code="max_single_request_exceeded",
+                )
+            return await state.budget_guard.check_and_reserve(
+                state.db, token_record, active_decision.estimated_cost_usd
             )
 
         # Atomically reserve estimated request cost to eliminate concurrent budget races
-        reserved_usd = await state.budget_guard.check_and_reserve(
-            state.db, token_record, decision.estimated_cost_usd
-        )
+        reserved_usd = await _reserve(decision)
         stream_owns_reservation = False
 
         # 9. Dispatch upstream (supporting secondary adapters & 402 -> :free fallback in auto mode)
         async def _dispatch_stream(
-            active_payload: dict[str, Any], active_decision: Any
+            active_payload: dict[str, Any], active_decision: RouteDecision
         ) -> tuple[str, bytes, AsyncGenerator[bytes, None]]:
             if active_decision.provider_name != "openrouter":
                 sec_adapter = state.secondary_adapters[active_decision.provider_name]
                 raw_iter = sec_adapter.chat_completion_stream(active_payload, active_decision)
-                first = await raw_iter.__anext__()
+                try:
+                    first = await anext(raw_iter)
+                except StopAsyncIteration as exc:
+                    raise ORTFError(
+                        502,
+                        "Secondary provider returned an empty stream.",
+                        "upstream_error",
+                        "secondary_stream_error",
+                    ) from exc
                 return active_decision.primary_model, first, raw_iter
             return await state.openrouter_adapter.open_stream_with_failover(
                 active_payload, active_decision
             )
 
         async def _dispatch_non_stream(
-            active_payload: dict[str, Any], active_decision: Any
+            active_payload: dict[str, Any], active_decision: RouteDecision
         ) -> tuple[dict[str, Any], str]:
             if active_decision.provider_name != "openrouter":
                 sec_adapter = state.secondary_adapters[active_decision.provider_name]
@@ -649,7 +669,9 @@ def create_app(
                 active_payload, active_decision
             )
 
-        async def _fallback_to_free_on_402() -> tuple[Any, SecurityReport, list[dict[str, Any]], int]:
+        async def _fallback_to_free_on_402() -> tuple[
+            RouteDecision, SecurityReport, list[dict[str, Any]], int
+        ]:
             fb_sec = sec_report
             fb_msgs = compressed_messages
             fb_saved = tokens_saved_comp
@@ -673,14 +695,53 @@ def create_app(
             )
             return fb_decision, fb_sec, fb_msgs, fb_saved
 
-        try:
-            if is_stream:
+        async def _dispatch_with_fallback(
+            dispatch: Callable[[dict[str, Any], RouteDecision], Awaitable[_DispatchResult]],
+        ) -> _DispatchResult:
+            nonlocal decision, sec_report, compressed_messages, tokens_saved_comp, reserved_usd
+            try:
                 try:
-                    used_model, first_chunk, rest_iter = await _dispatch_stream(
-                        working_payload, decision
-                    )
+                    return await dispatch(working_payload, decision)
                 except ORTFError as exc:
-                    if (
+                    if decision.provider_name == "phantomgpu":
+                        relay_config = state.secondary_adapters["phantomgpu"].provider_config
+                        fallback_mode = decision.mode
+                        if fallback_mode == RoutingMode.PHANTOMGPU:
+                            fallback_mode = (
+                                RoutingMode.SECURE_ZDR
+                                if sec_report.requires_zdr
+                                else RoutingMode.AUTO
+                            )
+                        if (
+                            exc.code != UNAVAILABLE_CODE
+                            or not relay_config.fallback_to_openrouter
+                            or not state.openrouter_adapter.api_key
+                            or fallback_mode not in token_record.allowed_modes
+                        ):
+                            raise
+                        if fallback_mode == RoutingMode.SECURE_ZDR:
+                            sec_report = state.security.scan_and_enforce(
+                                payload["messages"],
+                                header_action=header_pii_action,
+                                token_privacy=token_record.privacy_level,
+                                force_redact=True,
+                            )
+                            compressed_messages, tokens_saved_comp = state.compressor.compress(
+                                sec_report.sanitized_messages
+                            )
+                            working_payload["messages"] = compressed_messages
+                        await _refresh_openrouter()
+                        decision = await state.router.route(
+                            profile=profile,
+                            security_report=sec_report,
+                            quota=state.catalog.quota_state,
+                            header_mode=fallback_mode.value,
+                            token_record=token_record,
+                            requested_max_tokens=working_payload.get("max_tokens"),
+                            openrouter_only=True,
+                        )
+                        reserved_usd = await _reserve(decision)
+                    elif (
                         exc.status_code == 402
                         and mode == RoutingMode.AUTO
                         and state.catalog.quota_state.free_daily_remaining > 0
@@ -689,48 +750,32 @@ def create_app(
                             await _fallback_to_free_on_402()
                         )
                         working_payload["messages"] = compressed_messages
-                        try:
-                            used_model, first_chunk, rest_iter = await _dispatch_stream(
-                                working_payload, decision
-                            )
-                        except ORTFError as retry_exc:
-                            state.stickiness.clear_pin(profile.session_id)
-                            await state.db.record_ledger_entry(
-                                token_id=token_record.token_id,
-                                mode=decision.mode.value,
-                                tier=decision.tier.value,
-                                selected_model=decision.primary_model,
-                                provider_name=decision.provider_name,
-                                cache_hit=False,
-                                pii_triggered=sec_report.has_sensitive_data,
-                                prompt_tokens=profile.estimated_input_tokens,
-                                completion_tokens=0,
-                                tokens_saved_compression=tokens_saved_comp,
-                                actual_cost_usd=0.0,
-                                baseline_flagship_cost_usd=0.0,
-                                latency_ms=int((time.monotonic() - t_start) * 1000),
-                                status_code=retry_exc.status_code,
-                            )
-                            raise
                     else:
-                        state.stickiness.clear_pin(profile.session_id)
-                        await state.db.record_ledger_entry(
-                            token_id=token_record.token_id,
-                            mode=decision.mode.value,
-                            tier=decision.tier.value,
-                            selected_model=decision.primary_model,
-                            provider_name=decision.provider_name,
-                            cache_hit=False,
-                            pii_triggered=sec_report.has_sensitive_data,
-                            prompt_tokens=profile.estimated_input_tokens,
-                            completion_tokens=0,
-                            tokens_saved_compression=tokens_saved_comp,
-                            actual_cost_usd=0.0,
-                            baseline_flagship_cost_usd=0.0,
-                            latency_ms=int((time.monotonic() - t_start) * 1000),
-                            status_code=exc.status_code,
-                        )
                         raise
+                return await dispatch(working_payload, decision)
+            except ORTFError as exc:
+                state.stickiness.clear_pin(profile.session_id)
+                await state.db.record_ledger_entry(
+                    token_id=token_record.token_id,
+                    mode=decision.mode.value,
+                    tier=decision.tier.value,
+                    selected_model=decision.primary_model,
+                    provider_name=decision.provider_name,
+                    cache_hit=False,
+                    pii_triggered=sec_report.has_sensitive_data,
+                    prompt_tokens=profile.estimated_input_tokens,
+                    completion_tokens=0,
+                    tokens_saved_compression=tokens_saved_comp,
+                    actual_cost_usd=0.0,
+                    baseline_flagship_cost_usd=0.0,
+                    latency_ms=int((time.monotonic() - t_start) * 1000),
+                    status_code=exc.status_code,
+                )
+                raise
+
+        try:
+            if is_stream:
+                used_model, first_chunk, rest_iter = await _dispatch_with_fallback(_dispatch_stream)
 
                 state.stickiness.pin_model(profile.session_id, used_model)
                 headers = {
@@ -789,6 +834,7 @@ def create_app(
                                 prompt_toks,
                                 comp_toks,
                                 rehydrator.usage,
+                                provider_name=decision.provider_name,
                             )
                             baseline_cost = _compute_baseline_cost(
                                 state.config,
@@ -822,61 +868,7 @@ def create_app(
                 stream_owns_reservation = True
                 return response
 
-            # Non-streaming completion
-            try:
-                upstream_resp, used_model = await _dispatch_non_stream(working_payload, decision)
-            except ORTFError as exc:
-                if (
-                    exc.status_code == 402
-                    and mode == RoutingMode.AUTO
-                    and state.catalog.quota_state.free_daily_remaining > 0
-                ):
-                    decision, sec_report, compressed_messages, tokens_saved_comp = (
-                        await _fallback_to_free_on_402()
-                    )
-                    working_payload["messages"] = compressed_messages
-                    try:
-                        upstream_resp, used_model = await _dispatch_non_stream(
-                            working_payload, decision
-                        )
-                    except ORTFError as retry_exc:
-                        state.stickiness.clear_pin(profile.session_id)
-                        await state.db.record_ledger_entry(
-                            token_id=token_record.token_id,
-                            mode=decision.mode.value,
-                            tier=decision.tier.value,
-                            selected_model=decision.primary_model,
-                            provider_name=decision.provider_name,
-                            cache_hit=False,
-                            pii_triggered=sec_report.has_sensitive_data,
-                            prompt_tokens=profile.estimated_input_tokens,
-                            completion_tokens=0,
-                            tokens_saved_compression=tokens_saved_comp,
-                            actual_cost_usd=0.0,
-                            baseline_flagship_cost_usd=0.0,
-                            latency_ms=int((time.monotonic() - t_start) * 1000),
-                            status_code=retry_exc.status_code,
-                        )
-                        raise
-                else:
-                    state.stickiness.clear_pin(profile.session_id)
-                    await state.db.record_ledger_entry(
-                        token_id=token_record.token_id,
-                        mode=decision.mode.value,
-                        tier=decision.tier.value,
-                        selected_model=decision.primary_model,
-                        provider_name=decision.provider_name,
-                        cache_hit=False,
-                        pii_triggered=sec_report.has_sensitive_data,
-                        prompt_tokens=profile.estimated_input_tokens,
-                        completion_tokens=0,
-                        tokens_saved_compression=tokens_saved_comp,
-                        actual_cost_usd=0.0,
-                        baseline_flagship_cost_usd=0.0,
-                        latency_ms=int((time.monotonic() - t_start) * 1000),
-                        status_code=exc.status_code,
-                    )
-                    raise
+            upstream_resp, used_model = await _dispatch_with_fallback(_dispatch_non_stream)
 
             state.stickiness.pin_model(profile.session_id, used_model)
             upstream_resp = _rehydrate_completion_payload(
@@ -898,7 +890,13 @@ def create_app(
                 )
             )
             actual_cost = _compute_actual_cost(
-                state.config, state.catalog, selected_model, prompt_tokens, completion_tokens, usage
+                state.config,
+                state.catalog,
+                selected_model,
+                prompt_tokens,
+                completion_tokens,
+                usage,
+                provider_name=decision.provider_name,
             )
             baseline_cost = _compute_baseline_cost(
                 state.config, prompt_tokens + tokens_saved_comp, completion_tokens
