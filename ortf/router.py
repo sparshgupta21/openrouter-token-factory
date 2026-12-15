@@ -74,7 +74,7 @@ def _rank_paid_for_tier(models: list[ModelInfo], tier: ComplexityTier) -> list[M
 
 
 def _with_floor_suffix(model_id: str) -> str:
-    if model_id.endswith((":floor", ":free")) or model_id.startswith("openrouter/"):
+    if ":" in model_id or model_id.startswith("openrouter/"):
         return model_id
     return f"{model_id}:floor"
 

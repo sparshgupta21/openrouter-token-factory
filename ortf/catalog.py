@@ -251,9 +251,11 @@ class CatalogService:
         return items
 
     def paid_models(self) -> list[ModelInfo]:
-        """Return discovered paid models (excluding `:free` and meta-routers)."""
+        """Return discovered paid models (excluding `:free`, meta-routers, and zero-priced media/router entries)."""
         return [
             m
             for m in self.models
-            if not m.is_free and m.id not in ("openrouter/auto", "openrouter/free")
+            if not m.is_free
+            and not m.id.startswith("openrouter/")
+            and (m.prompt_price > 0.0 or m.completion_price > 0.0)
         ]

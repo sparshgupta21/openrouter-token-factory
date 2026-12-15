@@ -46,6 +46,20 @@ def _sample_catalog() -> CatalogService:
                 "supported_parameters": ["reasoning", "tools"],
             },
             {
+                "id": "openrouter/auto-code",
+                "name": "OpenRouter Auto Code",
+                "context_length": 200000,
+                "pricing": {"prompt": "0", "completion": "0"},
+                "supported_parameters": ["tools", "temperature"],
+            },
+            {
+                "id": "typesafe/jev-router",
+                "name": "Jev Router",
+                "context_length": 200000,
+                "pricing": {"prompt": "0", "completion": "0"},
+                "supported_parameters": ["tools", "temperature"],
+            },
+            {
                 "id": "vendor/cheap-paid-8b",
                 "name": "Cheap Paid 8B",
                 "context_length": 128000,
