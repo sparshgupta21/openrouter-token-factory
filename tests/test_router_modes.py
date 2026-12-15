@@ -25,7 +25,7 @@ from ortf.router import RoutingEngine
 
 
 @pytest.fixture
-async def sample_catalog(respx_mock: respx.MockRouter) -> AsyncIterator[CatalogService]:
+def mock_endpoints(respx_mock: respx.MockRouter) -> respx.MockRouter:
     respx_mock.get(
         host="openrouter.ai", path__regex=r"^/api/v1/models/[^/]+/[^/]+/endpoints$"
     ).mock(
@@ -38,6 +38,11 @@ async def sample_catalog(respx_mock: respx.MockRouter) -> AsyncIterator[CatalogS
             },
         )
     )
+    return respx_mock
+
+
+@pytest.fixture
+async def sample_catalog(mock_endpoints: respx.MockRouter) -> AsyncIterator[CatalogService]:
     catalog = CatalogService()
     catalog.load_models_payload(
         [
@@ -270,7 +275,9 @@ async def test_auto_mode_zero_balance_routes_all_tiers_to_free(
 
 
 @pytest.mark.asyncio
-async def test_router_clamps_max_tokens_to_model_context() -> None:
+async def test_router_clamps_max_tokens_to_model_context(
+    mock_endpoints: respx.MockRouter,
+) -> None:
     cfg = ORTFConfig()
     cat = CatalogService()
     cat.load_models_payload(
