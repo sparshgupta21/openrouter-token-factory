@@ -14,9 +14,9 @@ Using OpenRouter directly from an IDE or agent loop often wastes paid credits on
 | :--- | :--- |
 | **`$0` Free-Tier Intelligence** | Dynamically discovers `:free` models and partitions them into `free-light`, `free-workhorse`, and `free-heavy` (no hardcoded model slugs). Paces requests at **`18 RPM`** (safely under OpenRouter's `20 RPM` cap) so you don't waste your `50` or `1,000` daily `:free` requests on `429` errors. |
 | **Lower Paid Spend (`:floor` + Downshift)** | In `ortf/auto`, simple tasks harvest `:free` models while funded complex tasks sort capable paid models by lowest cost (`:floor`). If your balance drops below `$1.00`, `ortf` automatically caps complexity at `workhorse`. If your balance is `$0.00` (detected via `/api/v1/credits`), `ortf/auto` routes **all tiers** to `:free` so you never hit `402` errors. |
-| **Zero-Token Cache & Code-Safe Compression** | Exact SHA-256 + near-duplicate Jaccard (`>= 0.94`) SQLite cache serves repeated low-temperature prompts in milliseconds at `$0` cost. Code-safe whitespace compaction & history windowing shrink bloated agent histories without mutating fenced code blocks. |
-| **Uptime & Stream Failover** | Queries OpenRouter `/endpoints` telemetry to filter out routes below `98.0%` 30-min uptime, quarantines flaky routes via a SQLite circuit breaker, and fails over pre-first-token `429/502/503/504` or `12s` TTFT timeouts on SSE streams. |
-| **Zero-Trust Security & PII Firewall** | Your master `sk-or-v1-...` OpenRouter key stays in your OS keyring (or AES-256 `~/.ortf/vault.enc`) and is **never** given to your IDE or pushed to GitHub. Clients use scoped `ortf_local_...` tokens with daily USD caps. Outbound messages are scanned for secrets, PII, Luhn credit cards, prompt injections, and markdown exfiltration beacons (`auto_upgrade_zdr`, `redact_local`, or `block`). |
+| **Zero-Token Cache & Code-Safe Compression** | Exact SHA-256 + near-duplicate Jaccard (`>= 0.94`) SQLite cache serves repeated low-temperature prompts in milliseconds at `$0` cost. Note that `prompt_cache` stores normalized prompt word tokens and full response JSON in local SQLite until expiry (default `cache.ttl_seconds: 3600`); set `cache.enabled: false` in `~/.ortf/config.yaml` (or clear `prompt_cache` in `~/.ortf/ortf.db`) if you want to disable local response caching. Code-safe whitespace compaction & history windowing shrink bloated agent histories without mutating fenced code blocks. |
+| **Uptime & Stream Failover** | Queries OpenRouter `/endpoints` telemetry to prefer routes with `>= 98.0%` 30-min uptime (falling back to the best available when none qualify), quarantines flaky routes via a SQLite circuit breaker, and fails over pre-first-token `429/502/503/504` or `12s` TTFT timeouts on SSE streams. |
+| **Zero-Trust Security & PII Firewall** | Your master `sk-or-v1-...` OpenRouter key stays in your OS keyring (or PBKDF2-derived Fernet encrypted `~/.ortf/vault.enc`, AES-128-CBC + HMAC-SHA256) and is **never** given to your IDE or pushed to GitHub. Clients use scoped `ortf_local_...` tokens with a daily USD spend ceiling checked before each request (not a hard cap: a single request or concurrent calls can exceed it). Outbound messages are scanned for secrets, PII, Luhn credit cards, prompt injections, and markdown exfiltration beacons (`auto_upgrade_zdr`, `redact_local`, or `block`). |
 | **Built-In Web Chat UI & Live Usage Dashboard** | Includes a local streaming **Chat Playground** (`http://127.0.0.1:8787/chat`) and auto-refreshing **Usage & Quota Dashboard** (`http://127.0.0.1:8787/`) plus a terminal dashboard (`ortf top`). |
 
 ---
@@ -26,7 +26,7 @@ Using OpenRouter directly from an IDE or agent loop often wastes paid credits on
 - **Do NOT commit** your `sk-or-v1-...` key to any file in a GitHub repository.
 - This repo's `.gitignore` already excludes `.env`, `.ortf/`, `*.db`, `*.enc`, `*.key`, `*.secret`, and `*API*Key*.txt`.
 - Store your OpenRouter key privately using one of:
-  1. **Local Machine:** `ortf init` (saves into Windows/macOS/Linux OS keyring or AES-256 `~/.ortf/vault.enc`).
+  1. **Local Machine:** `ortf init` (saves into Windows/macOS/Linux OS keyring or PBKDF2-derived Fernet encrypted `~/.ortf/vault.enc`, AES-128-CBC + HMAC-SHA256).
   2. **GitHub Codespaces (Browser):** **GitHub Settings → Codespaces → Secrets** (`OPENROUTER_API_KEY` — encrypted to your personal GitHub account, invisible to anyone viewing the public repo).
   3. **Docker:** Runtime environment variable `$OPENROUTER_API_KEY`.
 
@@ -97,6 +97,6 @@ Once `ortf serve` is running:
 | :--- | :--- | :--- |
 | **`ortf/free-only`** | Users who want **$0.00 spend always** (even after adding `$10` to unlock `1,000` RPD!) | Strictly `:free` models only, `18 RPM` paced, local PII redaction. Never touches paid credits. |
 | **`ortf/auto`** | Best overall balance of speed, capability & savings | Uses `:free` for all tiers when balance is `$0`. When funded (`> $0`), harvests `:free` for `nano`/`light` prompts and routes `workhorse`/`frontier`/ZDR prompts to cheapest `:floor` paid models. |
-| **`ortf/paid`** | Consistent paid reliability | Healthy (`>= 98%` uptime) `:floor` paid models only. |
+| **`ortf/paid`** | Consistent paid reliability | Paid `:floor` models only; prefers `>= 98%` 30-min uptime routes, falling back to the best available when none qualify. |
 | **`ortf/secure-zdr`** | Sensitive code/data | Paid ZDR-only (`zdr: true`, `data_collection: "deny"`) + local PII redaction & re-hydration. |
 | **`ortf/fast`** | Latency-critical interactive turns | Sorts upstream providers by `p90 <= 1.2s` latency and `p50 >= 60 tok/s` throughput. |
