@@ -35,7 +35,7 @@ A local-first, OpenAI-compatible LLM routing proxy, CLI, and Python SDK engineer
 │  6. Live Catalog + 18-RPM Pacer + CircuitBreaker (ortf/health.py)    │
 │  7. Mode-Aware Router & Pre-Token SSE Failover   (ortf/router.py)    │
 └──────────────────────────────────────────────────────────────────────┘
-        │  Master key from OS Keyring / PBKDF2-derived Fernet Vault (AES-128-CBC + HMAC-SHA256)
+        │  Master key from OS Keyring / versioned PBKDF2-HMAC-SHA256 + AES-256-GCM File Vault
         ▼
   OpenRouter API (/models, /endpoints, /key, /chat/completions)
 ```
@@ -46,9 +46,9 @@ A local-first, OpenAI-compatible LLM routing proxy, CLI, and Python SDK engineer
 
 - **Dual `$0` Free & Paid Intelligence:** Dynamically discovers and partitions `:free` models into `free-light`, `free-workhorse`, and `free-heavy` (never hardcoding model slugs), paces `:free` calls at `18 RPM` below OpenRouter's `20 RPM` limit, harvests free quota for simple prompts in `auto` mode, and appends `:floor` for lowest-price paid routing.
 - **Credit-Cliff Downshifting:** Automatically caps complexity at `workhorse` when your OpenRouter balance drops below `$1.00`.
-- **Uptime & Pre-First-Token Failover:** Filters endpoints with `< 98.0%` 30-minute uptime, quarantines flaky routes via a SQLite-persisted circuit breaker, maintains KV-cache session stickiness, and fails over pre-first-token `429/502/503/504` or `12s` TTFT timeouts on SSE streams.
-- **Zero-Trust Security & PII Guardrails:** Stores your master OpenRouter key in the OS keyring (with versioned PBKDF2-SHA256 + AES-256-GCM file vault fallback), issues scoped `ortf_local_...` client tokens with daily USD ceilings, detects API keys/JWTs/PII/Luhn credit cards/high-entropy secrets, and supports `auto_upgrade_zdr`, `redact_local` (with response re-hydration), or `block`.
-- **Zero-Prompt Persistence:** Raw prompts and completions are never written to logs or the request ledger.
+- **Uptime & Pre-First-Token Failover:** Prefers endpoints with `>= 98.0%` 30-minute uptime (falling back to candidates ordered by best available uptime when no probed candidate qualifies; unprobed candidates and missing telemetry can pass through), quarantines flaky routes via a SQLite-persisted circuit breaker, maintains KV-cache session stickiness, and fails over pre-first-token `429/502/503/504` or `12s` TTFT timeouts on SSE streams.
+- **Zero-Trust Security & PII Guardrails:** Stores your master OpenRouter key in the OS keyring (with a versioned PBKDF2-HMAC-SHA256 + AES-256-GCM file vault fallback; legacy Fernet vaults remain readable), issues scoped `ortf_local_...` client tokens with daily USD budgets (enforced via a ledger pre-check and estimated in-process reservation before dispatch, not a hard cap on billed spend), detects API keys/JWTs/PII/Luhn credit cards/high-entropy secrets, and supports `auto_upgrade_zdr`, `redact_local` (with response re-hydration), or `block`.
+- **Zero-Prompt Persistence:** Prompts and completions are never written to logs or the request ledger. The local SQLite response cache (on by default, scoped per token and mode, 1-hour TTL) stores normalized prompt words and full response JSON until expiry; disable it with `cache.enabled: false` in `~/.ortf/config.yaml`.
 
 ---
 
@@ -87,7 +87,7 @@ ortf serve
 ```
 Then open **`http://127.0.0.1:8787/`** in your browser for the built-in **Usage & Quota Dashboard** and **Chat Playground** (`/chat`), or reload VS Code (`Developer: Reload Window`) and select **`ORTF Free Only`** / **`ORTF Auto`** in Chat.
 
-> **Security Note for GitHub Users:** Never commit your `sk-or-v1-...` OpenRouter API key to a public GitHub repository. Always store it locally via `ortf init` (OS keyring / PBKDF2-derived Fernet vault using AES-128-CBC + HMAC-SHA256) or pass `OPENROUTER_API_KEY` via environment variables / encrypted GitHub Codespaces Secrets.
+> **Security Note for GitHub Users:** Never commit your `sk-or-v1-...` OpenRouter API key to a public GitHub repository. Always store it locally via `ortf init` (OS keyring / versioned PBKDF2-HMAC-SHA256 + AES-256-GCM file vault; legacy Fernet vaults remain readable) or pass `OPENROUTER_API_KEY` via environment variables / encrypted GitHub Codespaces Secrets.
 
 ### 3. Monitor Live Savings
 ```bash
@@ -156,6 +156,8 @@ print(resp.choices[0].message.content)
 ---
 
 ## Docker Deployment
+
+`docker-compose.yml` requires `ORTF_MASTER_PASSPHRASE` (there is no default):
 
 ```bash
 export ORTF_MASTER_PASSPHRASE="your-strong-passphrase"

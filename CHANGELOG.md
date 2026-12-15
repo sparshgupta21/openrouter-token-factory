@@ -26,10 +26,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Docs and CLI text described the file vault as AES-256; it uses PBKDF2-derived Fernet
-  encryption (AES-128-CBC with HMAC-SHA256).
-- README and user guide now describe the daily budget as a pre-request check, the uptime
-  filter as a preference with fallback, and the local response cache's on-disk storage.
+- README, user guide, and governance docs now describe the uptime filter as a preference
+  with fallback, the daily budget as an estimate-based reservation rather than a hard cap
+  on billed spend, and the local response cache's on-disk storage.
 
 ## [0.1.0] - 2026-12-15
 
