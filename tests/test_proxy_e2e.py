@@ -463,3 +463,139 @@ async def test_proxy_secondary_ollama_provider_without_openrouter_key(
                 assert resp.status_code == 200
                 assert resp.json()["choices"][0]["message"]["content"] == "Local OK"
                 assert resp.headers["X-ORTF-Model-Selected"] == "qwen2.5-coder:7b"
+
+
+@pytest.mark.asyncio
+async def test_proxy_sse_first_chunk_error_failover_tool_calls_and_remote_stats_auth(
+    db: DatabaseManager,
+) -> None:
+    from ortf.config import SecurityConfig
+
+    raw_token, _ = await create_client_token(db, name="hardening-e2e")
+    catalog = _seeded_catalog()
+    app = create_app(
+        config=ORTFConfig(
+            security=SecurityConfig(allowed_client_hosts=["127.0.0.1", "::1", "192.0.2.99"])
+        ),
+        db=db,
+        catalog=catalog,
+        master_api_key="sk-or-v1-test-key",
+    )
+
+    sse_calls: list[str] = []
+
+    def chat_side_effect(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        if body.get("stream"):
+            sse_calls.append(body["model"])
+            if len(sse_calls) == 1:
+                err_sse = 'data: {"error":{"code":502,"message":"Upstream provider died mid-handshake"}}\n\n'
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "text/event-stream"},
+                    content=err_sse.encode("utf-8"),
+                )
+            ok_sse = (
+                'data: {"choices":[{"delta":{"content":"Recovered stream"}}]}\n\n'
+                "data: [DONE]\n\n"
+            )
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=ok_sse.encode("utf-8"),
+            )
+
+        # Non-streaming response containing placeholder in both content and tool_calls.arguments
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-tool-noleak",
+                "model": "gamma/cheap-8b:floor",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "Sent to [ORTF_SEC_1]",
+                            "tool_calls": [
+                                {
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "send_mail",
+                                        "arguments": '{"to": "[ORTF_SEC_1]"}',
+                                    },
+                                }
+                            ],
+                        },
+                    }
+                ],
+                "usage": {"prompt_tokens": 12, "completion_tokens": 6},
+            },
+        )
+
+    with respx.mock(assert_all_called=False) as mock_router:
+        mock_router.route(host="127.0.0.1").pass_through()
+        mock_router.get(url__startswith="https://openrouter.ai/api/v1/models/").mock(
+            return_value=httpx.Response(200, json={"data": {"endpoints": []}})
+        )
+        mock_router.get("https://openrouter.ai/api/v1/key").mock(
+            return_value=httpx.Response(
+                200,
+                json={"data": {"limit_remaining": 5.0, "free_model_daily_requests": {"remaining": 20, "limit": 50}}},
+            )
+        )
+        mock_router.get("https://openrouter.ai/api/v1/credits").mock(
+            return_value=httpx.Response(200, json={"data": {"total_credits": 5.0, "total_usage": 0.0}})
+        )
+        mock_router.post("https://openrouter.ai/api/v1/chat/completions").mock(
+            side_effect=chat_side_effect
+        )
+
+        async with app.router.lifespan_context(app):
+            # 1. Remote allowed host requires Bearer auth on /v1/ortf/stats
+            remote_transport = httpx.ASGITransport(app=app, client=("192.0.2.99", 50000))
+            async with httpx.AsyncClient(transport=remote_transport, base_url="http://127.0.0.1:8787") as remote_client:
+                unauth = await remote_client.get("/v1/ortf/stats")
+                assert unauth.status_code == 401
+
+                authed = await remote_client.get(
+                    "/v1/ortf/stats",
+                    headers={"Authorization": f"Bearer {raw_token}"},
+                )
+                assert authed.status_code == 200
+
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8787") as client:
+                # 2. SSE first-chunk error frame triggers pre-first-token failover
+                sse_resp = await client.post(
+                    "/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {raw_token}"},
+                    json={
+                        "model": "ortf/free-only",
+                        "stream": True,
+                        "messages": [{"role": "user", "content": "Test SSE error failover"}],
+                    },
+                )
+                assert sse_resp.status_code == 200
+                assert len(sse_calls) == 2
+                assert "Recovered stream" in sse_resp.text
+                assert sse_resp.headers["X-ORTF-Model-Selected"] == "beta/backup-7b:free"
+
+                # 3. Secrets are restored in content, NEVER inside tool_calls.function.arguments
+                tool_resp = await client.post(
+                    "/v1/chat/completions",
+                    headers={
+                        "Authorization": f"Bearer {raw_token}",
+                        "X-ORTF-PII-Action": "redact_local",
+                    },
+                    json={
+                        "model": "ortf/secure-zdr",
+                        "messages": [{"role": "user", "content": "Email alice@secret.io"}],
+                    },
+                )
+                assert tool_resp.status_code == 200
+                msg = tool_resp.json()["choices"][0]["message"]
+                assert "alice@secret.io" in msg["content"]
+                assert "alice@secret.io" not in msg["tool_calls"][0]["function"]["arguments"]
+                assert "[ORTF_SEC_1]" in msg["tool_calls"][0]["function"]["arguments"]

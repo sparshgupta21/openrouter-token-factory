@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from collections.abc import AsyncIterator
 from typing import Any
@@ -198,8 +199,27 @@ class OpenRouterAdapter(ProviderAdapter):
                     timeout=self.stream_first_token_timeout_seconds,
                 )
                 if line.startswith("data:") and line[5:].strip():
+                    payload_text = line[5:].strip()
+                    if payload_text != "[DONE]":
+                        try:
+                            first_obj = json.loads(payload_text)
+                        except json.JSONDecodeError:
+                            first_obj = None
+                        if isinstance(first_obj, dict) and isinstance(first_obj.get("error"), dict):
+                            err_obj = first_obj["error"]
+                            err_code = int(err_obj.get("code") or 502)
+                            err_msg = str(err_obj.get("message") or "Upstream SSE error")
+                            raise ORTFError(
+                                status_code=err_code,
+                                message=f"Upstream SSE error ({err_code}): {err_msg}",
+                                error_type="upstream_error",
+                                code="upstream_stream_error",
+                            )
                     first_chunk = (line + "\n\n").encode("utf-8")
                     break
+        except ORTFError:
+            await stream_ctx.__aexit__(None, None, None)
+            raise
         except Exception as exc:
             await stream_ctx.__aexit__(type(exc), exc, None)
             raise ORTFError(

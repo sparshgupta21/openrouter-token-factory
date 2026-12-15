@@ -278,3 +278,56 @@ async def test_router_clamps_max_tokens_to_model_context() -> None:
         requested_max_tokens=4096,
     )
     assert decision.max_tokens <= 4096 - 3000 - 64
+
+
+@pytest.mark.asyncio
+async def test_fast_mode_respects_zdr_and_worst_case_cost_includes_paid_fallbacks() -> None:
+    cfg = ORTFConfig()
+    cat = _sample_catalog()
+    cat.load_models_payload(
+        [
+            *[m.model_dump() for m in cat.models],
+            {
+                "id": "vendor/unknown-price-paid",
+                "name": "Unknown Price Paid",
+                "context_length": 32768,
+                "pricing": {"prompt": "0", "completion": "0"},
+                "supported_parameters": ["temperature", "tools"],
+            },
+        ]
+    )
+    engine = RoutingEngine(config=cfg, catalog=cat, pacer=FreeRPMPacer(18))
+    quota = KeyQuotaState(credit_remaining=10.0, free_daily_remaining=20, free_daily_limit=50)
+
+    # FAST mode with requires_zdr=True must enforce ZDR and exclude :free
+    zdr_report = SecurityReport(has_sensitive_data=True, requires_zdr=True)
+    d_fast_zdr = await engine.route(
+        profile=_make_profile(ComplexityTier.LIGHT),
+        security_report=zdr_report,
+        quota=quota,
+        requested_model="ortf/fast",
+    )
+    assert d_fast_zdr.zdr_enforced is True
+    assert d_fast_zdr.provider_preferences["zdr"] is True
+    assert d_fast_zdr.provider_preferences["data_collection"] == "deny"
+    assert not d_fast_zdr.primary_model.endswith(":free")
+
+    # AUTO with positive balance and paid fallback must reserve > $0 (worst-case across primary + fallbacks)
+    d_auto_paid_fb = await engine.route(
+        profile=_make_profile(ComplexityTier.LIGHT),
+        security_report=SecurityReport(),
+        quota=quota,
+        requested_model="ortf/auto",
+    )
+    assert d_auto_paid_fb.primary_model.endswith(":free")
+    assert any(not m.endswith(":free") for m in d_auto_paid_fb.fallback_models)
+    assert d_auto_paid_fb.estimated_cost_usd > 0.0
+
+    # Non-free model with 0/unknown listed pricing must NOT count as $0
+    d_unknown = await engine.route(
+        profile=_make_profile(ComplexityTier.LIGHT),
+        security_report=SecurityReport(),
+        quota=quota,
+        requested_model="vendor/unknown-price-paid",
+    )
+    assert d_unknown.estimated_cost_usd > 0.0

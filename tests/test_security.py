@@ -144,3 +144,46 @@ def test_high_entropy_secret_detection() -> None:
     report = engine.scan_and_enforce(messages)
     assert report.has_sensitive_data is True
     assert "high_entropy_secret" in report.findings
+
+
+def test_privacy_policy_cannot_be_downgraded_by_header() -> None:
+    # Base config is block -> header requesting redact_local or auto_upgrade_zdr must stay block
+    block_engine = SecurityEngine(SecurityConfig(default_pii_action=PIIAction.BLOCK))
+    assert block_engine.resolve_action(header_action="redact_local") == PIIAction.BLOCK
+    assert block_engine.resolve_action(header_action="auto_upgrade_zdr") == PIIAction.BLOCK
+
+    # Base config is redact_local -> header can tighten to block, cannot loosen to auto_upgrade_zdr
+    redact_engine = SecurityEngine(SecurityConfig(default_pii_action=PIIAction.REDACT_LOCAL))
+    assert redact_engine.resolve_action(header_action="auto_upgrade_zdr") == PIIAction.REDACT_LOCAL
+    assert redact_engine.resolve_action(header_action="block") == PIIAction.BLOCK
+
+
+def test_scans_system_assistant_tool_calls_and_new_token_formats() -> None:
+    engine = SecurityEngine(SecurityConfig(default_pii_action=PIIAction.REDACT_LOCAL))
+    messages = [
+        {"role": "system", "content": "STS key is ASIAIOSFODNN7EXAMPLE"},
+        {
+            "role": "assistant",
+            "content": "PAT is github_pat_11ABCDEFG0123456789_abcdefghijklmnop",
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {
+                        "name": "deploy",
+                        "arguments": '{"aws_key": "AKIAIOSFODNN7EXAMPLE"}',
+                    },
+                }
+            ],
+        },
+        {"role": "user", "content": "Proceed"},
+    ]
+    report = engine.scan_and_enforce(messages)
+    assert report.has_sensitive_data is True
+    assert "aws_access_key" in report.findings
+    assert "github_token" in report.findings
+    sanitized = report.sanitized_messages
+    assert "ASIAIOSFODNN7EXAMPLE" not in sanitized[0]["content"]
+    assert "github_pat_" not in sanitized[1]["content"]
+    assert "AKIAIOSFODNN7EXAMPLE" not in sanitized[1]["tool_calls"][0]["function"]["arguments"]
+    assert len(report.redaction_map) == 3

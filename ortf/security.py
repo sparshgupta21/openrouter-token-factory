@@ -13,9 +13,9 @@ from ortf.models import PIIAction, SecurityReport
 
 # Compiled Layer 1 Secret & PII patterns (ordered from most specific to generic)
 _SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
-    ("aws_access_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("aws_access_key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
     ("openrouter_api_key", re.compile(r"\bsk-or-v1-[a-zA-Z0-9]{12,}\b")),
-    ("github_token", re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{36,}\b")),
+    ("github_token", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]{36,}|github_pat_[A-Za-z0-9_]{20,})\b")),
     ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z\-_]{35}\b")),
     ("slack_token", re.compile(r"\bxox[baprs]-[0-9a-zA-Z-]{10,}\b")),
     ("openai_api_key", re.compile(r"\bsk-(?:proj-)?[a-zA-Z0-9_-]{20,}\b")),
@@ -200,6 +200,13 @@ def _scan_injections_and_beacons(
     return cleaned, reasons
 
 
+_PRIVACY_STRICTNESS: dict[PIIAction, int] = {
+    PIIAction.AUTO_UPGRADE_ZDR: 1,
+    PIIAction.REDACT_LOCAL: 2,
+    PIIAction.BLOCK: 3,
+}
+
+
 class SecurityEngine:
     """Three-layer security, PII redaction, ZDR upgrade, and injection scanner."""
 
@@ -212,15 +219,20 @@ class SecurityEngine:
         header_action: str | None = None,
         token_privacy: PIIAction | None = None,
     ) -> PIIAction:
-        """Resolve effective PII action: header -> token privacy -> config default."""
+        """Resolve effective PII action monotonically (headers can tighten, never downgrade)."""
+        baseline = token_privacy if token_privacy is not None else self.config.default_pii_action
+        # Token privacy cannot weaken global default if global default is stricter
+        if _PRIVACY_STRICTNESS[self.config.default_pii_action] > _PRIVACY_STRICTNESS[baseline]:
+            baseline = self.config.default_pii_action
+
         if header_action:
             try:
-                return PIIAction(header_action.strip().lower())
+                requested = PIIAction(header_action.strip().lower())
+                if _PRIVACY_STRICTNESS[requested] >= _PRIVACY_STRICTNESS[baseline]:
+                    return requested
             except ValueError:
                 pass
-        if token_privacy is not None:
-            return token_privacy
-        return self.config.default_pii_action
+        return baseline
 
     def scan_and_enforce(
         self,
@@ -290,18 +302,33 @@ class SecurityEngine:
         for msg in sanitized_messages:
             role = str(msg.get("role", "")).lower()
             is_untrusted = role in ("user", "tool", "function")
-            if not is_untrusted:
-                continue
 
+            # Layer 1 (Secrets/PII) applies to ALL outbound roles (including system/assistant),
+            # while Layer 3 (prompt-injection) applies only to untrusted user/tool payloads.
             content = msg.get("content")
             if isinstance(content, str):
-                msg["content"] = process_text(content, scan_pii=True, scan_inj=True)
+                msg["content"] = process_text(content, scan_pii=True, scan_inj=is_untrusted)
             elif isinstance(content, list):
                 for part in content:
                     if isinstance(part, dict) and part.get("type") == "text" and isinstance(
                         part.get("text"), str
                     ):
-                        part["text"] = process_text(part["text"], scan_pii=True, scan_inj=True)
+                        part["text"] = process_text(part["text"], scan_pii=True, scan_inj=is_untrusted)
+
+            tool_calls = msg.get("tool_calls")
+            if isinstance(tool_calls, list):
+                for tc in tool_calls:
+                    fn = tc.get("function") if isinstance(tc, dict) else None
+                    if isinstance(fn, dict) and isinstance(fn.get("arguments"), str):
+                        fn["arguments"] = process_text(
+                            fn["arguments"], scan_pii=True, scan_inj=is_untrusted
+                        )
+
+            func_call = msg.get("function_call")
+            if isinstance(func_call, dict) and isinstance(func_call.get("arguments"), str):
+                func_call["arguments"] = process_text(
+                    func_call["arguments"], scan_pii=True, scan_inj=is_untrusted
+                )
 
         has_sensitive = len(findings_set) > 0
         blocked = False

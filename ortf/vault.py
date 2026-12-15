@@ -1,17 +1,22 @@
-"""Master API key vault (OS keyring + AES-256 Fernet fallback) & scoped client token auth."""
+"""Master API key vault (OS keyring + versioned AES-256-GCM fallback) & scoped client token auth."""
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
+import json
 import os
 import secrets
+from collections import defaultdict
 from pathlib import Path
 
 import keyring
+from cryptography.exceptions import InvalidTag
 from cryptography.fernet import Fernet, InvalidToken
 from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 from keyring.errors import KeyringError, NoKeyringError
 
@@ -22,20 +27,25 @@ from ortf.models import ClientTokenRecord, ORTFError, PIIAction, RoutingMode
 KEYRING_SERVICE = "openrouter-token-factory"
 KEYRING_USERNAME = "openrouter_api_key"
 PBKDF2_ITERATIONS = 480_000
+VAULT_FORMAT_VERSION = 2
 
 
 class VaultError(Exception):
     """Raised when the master API key vault cannot store or decrypt a secret."""
 
 
-def _derive_fernet_key(passphrase: str, salt: bytes) -> bytes:
+def _derive_raw_key(passphrase: str, salt: bytes, iterations: int = PBKDF2_ITERATIONS) -> bytes:
     kdf = PBKDF2HMAC(
         algorithm=hashes.SHA256(),
         length=32,
         salt=salt,
-        iterations=PBKDF2_ITERATIONS,
+        iterations=iterations,
     )
-    return base64.urlsafe_b64encode(kdf.derive(passphrase.encode("utf-8")))
+    return kdf.derive(passphrase.encode("utf-8"))
+
+
+def _derive_fernet_key(passphrase: str, salt: bytes) -> bytes:
+    return base64.urlsafe_b64encode(_derive_raw_key(passphrase, salt))
 
 
 def _vault_file_path(ortf_home: Path | None = None) -> Path:
@@ -91,10 +101,19 @@ def store_master_api_key(
     vault_path = _vault_file_path(ortf_home)
     vault_path.parent.mkdir(parents=True, exist_ok=True)
     salt = secrets.token_bytes(16)
-    fernet = Fernet(_derive_fernet_key(secret, salt))
-    token = fernet.encrypt(api_key.strip().encode("utf-8"))
-    payload = base64.urlsafe_b64encode(salt) + b"\n" + token
-    vault_path.write_bytes(payload)
+    nonce = secrets.token_bytes(12)
+    key_256 = _derive_raw_key(secret, salt, PBKDF2_ITERATIONS)
+    ciphertext = AESGCM(key_256).encrypt(nonce, api_key.strip().encode("utf-8"), b"ortf-vault-v2")
+    envelope = {
+        "version": VAULT_FORMAT_VERSION,
+        "cipher": "aes-256-gcm",
+        "kdf": "pbkdf2-sha256",
+        "iterations": PBKDF2_ITERATIONS,
+        "salt": base64.urlsafe_b64encode(salt).decode("ascii"),
+        "nonce": base64.urlsafe_b64encode(nonce).decode("ascii"),
+        "ciphertext": base64.urlsafe_b64encode(ciphertext).decode("ascii"),
+    }
+    vault_path.write_text(json.dumps(envelope, indent=2) + "\n", encoding="utf-8")
     _ensure_private_permissions(vault_path)
     return "file"
 
@@ -123,6 +142,28 @@ def load_master_api_key(
 
     secret = _get_passphrase(passphrase)
     raw = vault_path.read_bytes()
+    # Version 2: JSON envelope with true AES-256-GCM AEAD
+    stripped = raw.lstrip()
+    if stripped.startswith(b"{"):
+        try:
+            doc = json.loads(stripped.decode("utf-8"))
+            if int(doc.get("version", 0)) != VAULT_FORMAT_VERSION:
+                raise VaultError(f"Unsupported vault format version: {doc.get('version')}")
+            salt = base64.urlsafe_b64decode(doc["salt"])
+            nonce = base64.urlsafe_b64decode(doc["nonce"])
+            ciphertext = base64.urlsafe_b64decode(doc["ciphertext"])
+            iterations = int(doc.get("iterations", PBKDF2_ITERATIONS))
+            key_256 = _derive_raw_key(secret, salt, iterations)
+            plaintext = AESGCM(key_256).decrypt(nonce, ciphertext, b"ortf-vault-v2")
+            return plaintext.decode("utf-8").strip()
+        except VaultError:
+            raise
+        except (KeyError, ValueError, TypeError, InvalidTag) as exc:
+            raise VaultError(
+                "Failed to decrypt ~/.ortf/vault.enc (invalid passphrase or corrupt v2 vault)."
+            ) from exc
+
+    # Legacy Version 1 fallback: `<salt_b64>\n<fernet_token>`
     try:
         salt_b64, encrypted_token = raw.split(b"\n", 1)
         salt = base64.urlsafe_b64decode(salt_b64)
@@ -237,3 +278,46 @@ async def check_daily_budget(
             code="budget_exceeded",
         )
     return spent
+
+
+class BudgetGuard:
+    """Atomic per-token in-flight budget reservation preventing concurrent overspend."""
+
+    def __init__(self) -> None:
+        self._locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+        self._in_flight_usd: dict[str, float] = defaultdict(float)
+
+    async def check_and_reserve(
+        self,
+        db: DatabaseManager,
+        token_record: ClientTokenRecord,
+        estimated_cost_usd: float = 0.0,
+    ) -> float:
+        """Atomically verify `(spent + in_flight + estimated_cost_usd)` fits within budget."""
+        reserve_amount = max(0.0, float(estimated_cost_usd))
+        async with self._locks[token_record.token_id]:
+            spent = await db.get_daily_spend_usd(token_record.token_id)
+            in_flight = self._in_flight_usd[token_record.token_id]
+            projected = spent + in_flight
+            if projected >= token_record.daily_budget_usd or (
+                reserve_amount > 0.0 and (projected + reserve_amount) > token_record.daily_budget_usd
+            ):
+                raise ORTFError(
+                    status_code=429,
+                    message=(
+                        f"Daily budget exceeded for token '{token_record.name}': "
+                        f"${projected:.4f} (+${reserve_amount:.4f} est) / ${token_record.daily_budget_usd:.2f}."
+                    ),
+                    error_type="rate_limit_error",
+                    code="budget_exceeded",
+                )
+            self._in_flight_usd[token_record.token_id] += reserve_amount
+            return reserve_amount
+
+    async def release(self, token_id: str, reserved_amount: float) -> None:
+        """Release an in-flight budget reservation after the request settles."""
+        if reserved_amount <= 0.0:
+            return
+        async with self._locks[token_id]:
+            remaining = self._in_flight_usd[token_id] - reserved_amount
+            self._in_flight_usd[token_id] = max(0.0, remaining)

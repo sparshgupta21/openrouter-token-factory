@@ -665,7 +665,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
     async function refreshStats() {
       try {
-        const res = await fetch("/v1/ortf/stats", { cache: "no-store" });
+        const savedTok = (document.getElementById("chatToken")?.value || "").trim();
+        const reqHeaders = savedTok ? { "Authorization": `Bearer ${savedTok}` } : {};
+        const res = await fetch("/v1/ortf/stats", { cache: "no-store", headers: reqHeaders });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
 

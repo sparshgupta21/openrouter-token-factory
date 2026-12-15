@@ -155,6 +155,22 @@ class RoutingEngine:
             return min(max_tokens, available)
         return max_tokens
 
+    def _estimate_slug_cost_usd(
+        self, slug: str, input_tokens: int, max_tokens: int
+    ) -> float:
+        if slug.endswith(":free") or slug == "openrouter/free":
+            return 0.0
+        base_id = slug.split(":floor", 1)[0]
+        info = self.catalog.models_by_id.get(slug) or self.catalog.models_by_id.get(base_id)
+        if info is not None:
+            if info.is_free:
+                return 0.0
+            return (input_tokens * info.prompt_price) + (max_tokens * info.completion_price)
+        # Conservative baseline for paid or unknown-price models (never silently $0)
+        p_rate = self.config.routing.flagship_baseline_prompt_per_1m / 1_000_000.0
+        c_rate = self.config.routing.flagship_baseline_completion_per_1m / 1_000_000.0
+        return (input_tokens * p_rate) + (max_tokens * c_rate)
+
     def _finalize_decision(
         self,
         *,
@@ -164,6 +180,19 @@ class RoutingEngine:
         decision.max_tokens = self._clamp_max_tokens(
             decision.primary_model, profile, decision.max_tokens
         )
+        if decision.provider_name == "openrouter" and decision.mode != RoutingMode.FREE_ONLY:
+            candidates = _dedupe_preserve_order(
+                [decision.primary_model, *decision.fallback_models]
+            )
+            decision.estimated_cost_usd = max(
+                (
+                    self._estimate_slug_cost_usd(
+                        slug, profile.estimated_input_tokens, decision.max_tokens
+                    )
+                    for slug in candidates
+                ),
+                default=0.0,
+            )
         if self.stickiness is not None:
             self.stickiness.pin_model(profile.session_id, decision.primary_model)
         return decision
@@ -439,7 +468,9 @@ class RoutingEngine:
         # MODE: fast
         if mode == RoutingMode.FAST:
             use_free = (
-                quota.credit_remaining is not None and quota.credit_remaining <= 0.0
+                not security_report.requires_zdr
+                and quota.credit_remaining is not None
+                and quota.credit_remaining <= 0.0
             )
             if use_free:
                 if acquire_pacer and not await self.pacer.acquire(wait_timeout=10.0):
@@ -463,11 +494,14 @@ class RoutingEngine:
                 )
                 primary_info = paid[0] if paid else None
 
-            prefs = {
+            prefs: dict[str, Any] = {
                 "sort": "latency",
                 "preferred_max_latency": {"p90": 1.2},
                 "preferred_min_throughput": {"p50": 60},
             }
+            if security_report.requires_zdr:
+                prefs["zdr"] = True
+                prefs["data_collection"] = "deny"
             return self._finalize_decision(
                 decision=RouteDecision(
                     provider_name="openrouter",
@@ -477,7 +511,7 @@ class RoutingEngine:
                     fallback_models=candidates,
                     provider_preferences=prefs,
                     max_tokens=max_tokens,
-                    zdr_enforced=False,
+                    zdr_enforced=security_report.requires_zdr,
                     estimated_cost_usd=self._estimate_cost_usd(
                         primary_info, profile.estimated_input_tokens, max_tokens
                     ),

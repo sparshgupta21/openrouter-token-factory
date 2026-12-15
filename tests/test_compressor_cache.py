@@ -105,3 +105,72 @@ async def test_prompt_cache_exact_and_jaccard_hits(db: DatabaseManager) -> None:
     # Different tier should not hit near-duplicate
     miss_tier = await cache.lookup(mode="auto", tier="frontier", messages=msg2)
     assert miss_tier is None
+
+
+@pytest.mark.asyncio
+async def test_prompt_cache_isolates_clients_and_modes(db: DatabaseManager) -> None:
+    cache = PromptCache(db, CacheConfig(jaccard_similarity_threshold=0.90))
+
+    base_words = [f"word{i}" for i in range(40)]
+    msg = [{"role": "user", "content": " ".join(base_words)}]
+    near_words = base_words[:-1] + ["nearvariant"]
+    near_msg = [{"role": "user", "content": " ".join(near_words)}]
+    response_payload = {
+        "id": "chatcmpl-tenant-a",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "tenant A"}}],
+    }
+
+    await cache.store(
+        mode="auto",
+        tier="light",
+        model_id="test/model:free",
+        messages=msg,
+        response_payload=response_payload,
+        token_id="tok_client_a",
+    )
+
+    # Same client & mode hits both exact and Jaccard
+    assert await cache.lookup(mode="auto", tier="light", messages=msg, token_id="tok_client_a") is not None
+    assert await cache.lookup(mode="auto", tier="light", messages=near_msg, token_id="tok_client_a") is not None
+
+    # Different client must miss both exact and Jaccard
+    assert await cache.lookup(mode="auto", tier="light", messages=msg, token_id="tok_client_b") is None
+    assert await cache.lookup(mode="auto", tier="light", messages=near_msg, token_id="tok_client_b") is None
+
+    # Same client but different routing mode must miss both exact and Jaccard
+    assert await cache.lookup(mode="fast", tier="light", messages=msg, token_id="tok_client_a") is None
+    assert await cache.lookup(mode="fast", tier="light", messages=near_msg, token_id="tok_client_a") is None
+
+
+@pytest.mark.asyncio
+async def test_legacy_prompt_cache_table_migrates_cleanly(tmp_path) -> None:
+    import sqlite3
+
+    db_file = tmp_path / "legacy_ortf.db"
+    conn = sqlite3.connect(db_file)
+    conn.executescript(
+        """
+        CREATE TABLE prompt_cache (
+            cache_key TEXT PRIMARY KEY,
+            normalized_tokens TEXT NOT NULL,
+            tier TEXT NOT NULL,
+            model_id TEXT NOT NULL,
+            response_json TEXT NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            expires_at REAL NOT NULL
+        );
+        INSERT INTO prompt_cache (cache_key, normalized_tokens, tier, model_id, response_json, expires_at)
+        VALUES ('old_k', '["hello"]', 'light', 'm:free', '{"id":"old"}', 9999999999.0);
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    migrated = DatabaseManager(db_file)
+    await migrated.initialize()
+    try:
+        async with migrated.conn.execute("PRAGMA table_info(prompt_cache)") as cur:
+            cols = {str(r["name"]) for r in await cur.fetchall()}
+        assert {"token_id", "mode"} <= cols
+    finally:
+        await migrated.close()

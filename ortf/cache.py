@@ -45,10 +45,16 @@ def jaccard_similarity(tokens_a: set[str], tokens_b: set[str]) -> float:
     return intersection / union if union else 0.0
 
 
-def compute_cache_key(mode: str, tier: str, messages: list[dict[str, Any]]) -> str:
-    """Compute deterministic SHA-256 cache key from mode, tier, and canonical messages JSON."""
+def compute_cache_key(
+    mode: str,
+    tier: str,
+    messages: list[dict[str, Any]],
+    *,
+    token_id: str = "",
+) -> str:
+    """Compute deterministic SHA-256 cache key scoped to client `token_id`, `mode`, `tier`, and messages."""
     canonical_json = json.dumps(messages, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-    raw = f"{mode}:{tier}:{canonical_json}"
+    raw = f"{token_id}:{mode}:{tier}:{canonical_json}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
@@ -82,10 +88,11 @@ class PromptCache:
         mode: str,
         tier: str,
         messages: list[dict[str, Any]],
+        token_id: str = "",
     ) -> dict[str, Any] | None:
-        """Look up exact cache key first, then near-duplicate Jaccard match in the same tier."""
+        """Look up exact cache key first, then near-duplicate Jaccard match scoped by client/mode/tier."""
         now = time.time()
-        cache_key = compute_cache_key(mode, tier, messages)
+        cache_key = compute_cache_key(mode, tier, messages, token_id=token_id)
 
         async with self.db.conn.execute(
             """
@@ -99,7 +106,7 @@ class PromptCache:
             if row is not None:
                 return json.loads(str(row["response_json"]))
 
-        # Step 2: Near-duplicate lookup via Jaccard similarity within same tier
+        # Step 2: Near-duplicate lookup via Jaccard similarity scoped strictly to same client/mode/tier
         query_tokens = set(normalize_word_tokens(messages))
         if not query_tokens:
             return None
@@ -108,11 +115,11 @@ class PromptCache:
             """
             SELECT normalized_tokens, response_json
             FROM prompt_cache
-            WHERE tier = ? AND expires_at > ?
+            WHERE token_id = ? AND mode = ? AND tier = ? AND expires_at > ?
             ORDER BY created_at DESC
             LIMIT 1000
             """,
-            (tier, now),
+            (token_id, mode, tier, now),
         ) as cur:
             rows = await cur.fetchall()
 
@@ -137,21 +144,22 @@ class PromptCache:
         model_id: str,
         messages: list[dict[str, Any]],
         response_payload: dict[str, Any],
+        token_id: str = "",
     ) -> None:
-        """Persist a cacheable response and evict expired or excess entries."""
+        """Persist a cacheable response scoped to client/mode/tier and evict expired/excess entries."""
         now = time.time()
         expires_at = now + self.config.ttl_seconds
-        cache_key = compute_cache_key(mode, tier, messages)
+        cache_key = compute_cache_key(mode, tier, messages, token_id=token_id)
         tokens_json = json.dumps(normalize_word_tokens(messages))
         response_json = json.dumps(response_payload)
 
         await self.db.conn.execute(
             """
             INSERT OR REPLACE INTO prompt_cache (
-                cache_key, normalized_tokens, tier, model_id, response_json, expires_at
-            ) VALUES (?, ?, ?, ?, ?, ?)
+                cache_key, token_id, mode, normalized_tokens, tier, model_id, response_json, expires_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (cache_key, tokens_json, tier, model_id, response_json, expires_at),
+            (cache_key, token_id, mode, tokens_json, tier, model_id, response_json, expires_at),
         )
         await self.db.conn.execute("DELETE FROM prompt_cache WHERE expires_at <= ?", (now,))
 

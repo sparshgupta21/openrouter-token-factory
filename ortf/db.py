@@ -48,6 +48,8 @@ CREATE INDEX IF NOT EXISTS idx_ledger_timestamp ON request_ledger(timestamp);
 
 CREATE TABLE IF NOT EXISTS prompt_cache (
     cache_key TEXT PRIMARY KEY,
+    token_id TEXT NOT NULL DEFAULT '',
+    mode TEXT NOT NULL DEFAULT '',
     normalized_tokens TEXT NOT NULL,
     tier TEXT NOT NULL,
     model_id TEXT NOT NULL,
@@ -84,7 +86,24 @@ class DatabaseManager:
         await self._conn.execute("PRAGMA synchronous=NORMAL;")
         await self._conn.execute("PRAGMA foreign_keys=ON;")
         await self._conn.executescript(SCHEMA_SQL)
+        await self._migrate_prompt_cache_scope()
         await self._conn.commit()
+
+    async def _migrate_prompt_cache_scope(self) -> None:
+        """Backfill `token_id` and `mode` columns on pre-existing `prompt_cache` tables."""
+        async with self.conn.execute("PRAGMA table_info(prompt_cache)") as cur:
+            cols = {str(r["name"]) for r in await cur.fetchall()}
+        if "token_id" not in cols:
+            await self.conn.execute(
+                "ALTER TABLE prompt_cache ADD COLUMN token_id TEXT NOT NULL DEFAULT ''"
+            )
+        if "mode" not in cols:
+            await self.conn.execute(
+                "ALTER TABLE prompt_cache ADD COLUMN mode TEXT NOT NULL DEFAULT ''"
+            )
+        await self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_cache_scope ON prompt_cache(token_id, mode, tier, expires_at)"
+        )
 
     async def close(self) -> None:
         """Close the SQLite connection cleanly."""

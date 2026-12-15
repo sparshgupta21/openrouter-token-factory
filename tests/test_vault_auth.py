@@ -54,6 +54,12 @@ def test_aes_file_vault_fallback_when_no_keyring(
     raw_bytes = vault_file.read_bytes()
     assert b"sk-or-v1-aes-fallback-secret" not in raw_bytes
 
+    import json as _json
+
+    envelope = _json.loads(raw_bytes.decode("utf-8"))
+    assert envelope["version"] == 2
+    assert envelope["cipher"] == "aes-256-gcm"
+
     assert load_master_api_key(ortf_home=ortf_home) == "sk-or-v1-aes-fallback-secret"
 
     monkeypatch.setenv("ORTF_MASTER_PASSPHRASE", "wrong-passphrase")
@@ -151,3 +157,30 @@ async def test_daily_budget_cutoff(db: DatabaseManager) -> None:
         await check_daily_budget(db, record)
     assert budget_exc.value.status_code == 429
     assert budget_exc.value.code == "budget_exceeded"
+
+
+@pytest.mark.asyncio
+async def test_budget_guard_prevents_parallel_overspend(db: DatabaseManager) -> None:
+    import asyncio
+
+    from ortf.vault import BudgetGuard
+
+    _, record = await create_client_token(
+        db,
+        name="concurrent-budget",
+        daily_budget_usd=1.00,
+    )
+    guard = BudgetGuard()
+
+    async def try_reserve() -> str:
+        try:
+            reserved = await guard.check_and_reserve(db, record, estimated_cost_usd=0.60)
+            await asyncio.sleep(0.02)
+            await guard.release(record.token_id, reserved)
+            return "ok"
+        except ORTFError as exc:
+            return exc.code
+
+    # Two concurrent $0.60 requests against a $1.00 daily cap: at most one may pass while in-flight
+    results = await asyncio.gather(try_reserve(), try_reserve())
+    assert sorted(results) == ["budget_exceeded", "ok"]

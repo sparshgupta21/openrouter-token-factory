@@ -36,7 +36,7 @@ A local-first, OpenAI-compatible LLM routing proxy, CLI, and Python SDK engineer
 - **Dual `$0` Free & Paid Intelligence:** Dynamically discovers and partitions `:free` models into `free-light`, `free-workhorse`, and `free-heavy` (never hardcoding model slugs), paces `:free` calls at `18 RPM` below OpenRouter's `20 RPM` limit, harvests free quota for simple prompts in `auto` mode, and appends `:floor` for lowest-price paid routing.
 - **Credit-Cliff Downshifting:** Automatically caps complexity at `workhorse` when your OpenRouter balance drops below `$1.00`.
 - **Uptime & Pre-First-Token Failover:** Filters endpoints with `< 98.0%` 30-minute uptime, quarantines flaky routes via a SQLite-persisted circuit breaker, maintains KV-cache session stickiness, and fails over pre-first-token `429/502/503/504` or `12s` TTFT timeouts on SSE streams.
-- **Zero-Trust Security & PII Guardrails:** Stores your master OpenRouter key in the OS keyring (with PBKDF2 + Fernet AES-256 fallback), issues scoped `ortf_local_...` client tokens with daily USD ceilings, detects API keys/JWTs/PII/Luhn credit cards/high-entropy secrets, and supports `auto_upgrade_zdr`, `redact_local` (with response re-hydration), or `block`.
+- **Zero-Trust Security & PII Guardrails:** Stores your master OpenRouter key in the OS keyring (with versioned PBKDF2-SHA256 + AES-256-GCM file vault fallback), issues scoped `ortf_local_...` client tokens with daily USD ceilings, detects API keys/JWTs/PII/Luhn credit cards/high-entropy secrets, and supports `auto_upgrade_zdr`, `redact_local` (with response re-hydration), or `block`.
 - **Zero-Prompt Persistence:** Raw prompts and completions are never written to logs or the request ledger.
 
 ---

@@ -8,7 +8,7 @@ services:
       - ORTF_HOME=/data/.ortf
       - ORTF_USE_FILE_VAULT=1
       - ORTF_ALLOWED_CLIENT_HOSTS=*
-      - ORTF_MASTER_PASSPHRASE=${ORTF_MASTER_PASSPHRASE:-change-me-in-production}
+      - ORTF_MASTER_PASSPHRASE=${ORTF_MASTER_PASSPHRASE:?Set ORTF_MASTER_PASSPHRASE before running docker compose}
       - OPENROUTER_API_KEY=${OPENROUTER_API_KEY:-}
     volumes:
       - ortf_data:/data/.ortf
