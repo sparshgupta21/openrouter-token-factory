@@ -31,6 +31,12 @@ def test_cli_init_with_api_key_flag(
                 },
             )
         )
+        mock_router.get("https://openrouter.ai/api/v1/credits").mock(
+            return_value=httpx.Response(
+                200,
+                json={"data": {"total_credits": 0.0, "total_usage": 0.0}},
+            )
+        )
         res = runner.invoke(app, ["init", "--api-key", "sk-or-v1-cli-test"])
     assert res.exit_code == 0
     assert "OpenRouter Key Verified" in res.stdout

@@ -176,9 +176,33 @@ class CatalogService:
         data = raw.get("data", {}) if isinstance(raw, dict) else {}
 
         limit_remaining_raw = data.get("limit_remaining")
-        credit_remaining = (
+        key_limit_remaining = (
             float(limit_remaining_raw) if limit_remaining_raw is not None else None
         )
+
+        # `/key` reports the API key's spend cap (`limit_remaining`), whereas `/credits`
+        # reports the actual account credit balance (`total_credits - total_usage`).
+        account_credits_remaining: float | None = None
+        try:
+            cred_resp = await self.client.get(
+                f"{self.base_url}/credits",
+                headers={"Authorization": f"Bearer {api_key}"},
+            )
+            if cred_resp.status_code == 200:
+                cred_data = cred_resp.json().get("data", {})
+                if isinstance(cred_data, dict) and "total_credits" in cred_data:
+                    total_credits = _parse_float(cred_data.get("total_credits"), 0.0)
+                    total_usage = _parse_float(cred_data.get("total_usage"), 0.0)
+                    account_credits_remaining = max(0.0, total_credits - total_usage)
+        except (httpx.HTTPError, ValueError):
+            account_credits_remaining = None
+
+        if account_credits_remaining is not None and key_limit_remaining is not None:
+            credit_remaining = min(key_limit_remaining, account_credits_remaining)
+        elif account_credits_remaining is not None:
+            credit_remaining = account_credits_remaining
+        else:
+            credit_remaining = key_limit_remaining
 
         free_req = data.get("free_model_daily_requests") or {}
         free_remaining = int(free_req.get("remaining", 50))

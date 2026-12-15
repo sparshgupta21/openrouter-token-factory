@@ -72,6 +72,12 @@ async def test_catalog_sync_and_uptime_gate() -> None:
             },
         )
     )
+    respx.get("https://openrouter.ai/api/v1/credits").mock(
+        return_value=httpx.Response(
+            200,
+            json={"data": {"total_credits": 12.5, "total_usage": 0.0}},
+        )
+    )
     respx.get("https://openrouter.ai/api/v1/models/alpha/small-7b/endpoints").mock(
         return_value=httpx.Response(
             200,
@@ -99,6 +105,36 @@ async def test_catalog_sync_and_uptime_gate() -> None:
         # When all candidates are below 98.0%, fall back to highest uptime
         alpha_only = await filter_healthy_models([models[0]], catalog=catalog, min_uptime=98.0)
         assert [m.id for m in alpha_only] == ["alpha/small-7b:free"]
+    finally:
+        await catalog.close()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_catalog_credits_overrides_inflated_key_limit() -> None:
+    respx.get("https://openrouter.ai/api/v1/key").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "data": {
+                    "limit_remaining": 99.94,
+                    "is_free_tier": True,
+                    "free_model_daily_requests": {"remaining": 47, "limit": 50},
+                }
+            },
+        )
+    )
+    respx.get("https://openrouter.ai/api/v1/credits").mock(
+        return_value=httpx.Response(
+            200,
+            json={"data": {"total_credits": 0, "total_usage": 0.06}},
+        )
+    )
+    catalog = CatalogService(health_config=HealthConfig())
+    try:
+        quota = await catalog.sync_key_quota("sk-or-v1-dummy", force=True)
+        assert quota.credit_remaining == 0.0
+        assert quota.free_daily_remaining == 47
     finally:
         await catalog.close()
 

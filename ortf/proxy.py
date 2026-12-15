@@ -312,6 +312,13 @@ def create_app(
             token_record=token_record,
         )
 
+        # Sync quota early so $0-balance accounts in `auto` mode know whether ZDR-paid is possible
+        try:
+            if state.openrouter_adapter.api_key:
+                await state.catalog.sync_key_quota(state.openrouter_adapter.api_key)
+        except httpx.HTTPError as exc:
+            logger.debug("Pre-security quota refresh skipped: %s", exc)
+
         # 3. Three-layer security scan & PII policy enforcement
         force_redact = mode == RoutingMode.SECURE_ZDR
         sec_report = state.security.scan_and_enforce(
@@ -321,9 +328,15 @@ def create_app(
             force_redact=force_redact,
         )
 
-        # In free-only mode, auto_upgrade_zdr must redact locally because :free does not guarantee ZDR
+        # In free-only mode (or $0 balance in auto mode), auto_upgrade_zdr must redact locally
+        # because :free endpoints do not guarantee ZDR and paid ZDR would fail with 402.
+        zero_balance_auto = (
+            mode == RoutingMode.AUTO
+            and state.catalog.quota_state.credit_remaining is not None
+            and state.catalog.quota_state.credit_remaining <= 0.0
+        )
         if (
-            mode == RoutingMode.FREE_ONLY
+            (mode == RoutingMode.FREE_ONLY or zero_balance_auto)
             and sec_report.has_sensitive_data
             and sec_report.requires_zdr
         ):

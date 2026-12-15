@@ -224,3 +224,24 @@ async def test_free_only_paid_secure_zdr_and_fast_modes() -> None:
             token_record=restricted,
         )
     assert perm_exc.value.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_auto_mode_zero_balance_routes_all_tiers_to_free() -> None:
+    cfg = ORTFConfig()
+    engine = RoutingEngine(
+        config=cfg,
+        catalog=_sample_catalog(),
+        pacer=FreeRPMPacer(18),
+    )
+    zero_quota = KeyQuotaState(credit_remaining=0.0, free_daily_remaining=47, free_daily_limit=50)
+
+    decision = await engine.route(
+        profile=_make_profile(ComplexityTier.FRONTIER, needs_tools=True),
+        security_report=SecurityReport(),
+        quota=zero_quota,
+        requested_model="ortf/auto",
+    )
+    assert decision.primary_model == "vendor/thinker-200b:free"
+    assert decision.estimated_cost_usd == 0.0
+    assert all(not m.endswith(":floor") for m in decision.fallback_models)

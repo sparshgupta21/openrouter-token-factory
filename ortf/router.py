@@ -432,6 +432,44 @@ class RoutingEngine:
             )
 
         # MODE: auto (default)
+        # 0. Zero-Balance Account Guard: route all tiers to `:free` instead of failing with 402
+        if (
+            quota.credit_remaining is not None
+            and quota.credit_remaining <= 0.0
+            and not security_report.requires_zdr
+        ):
+            if quota.free_daily_remaining <= 0:
+                raise ORTFError(
+                    status_code=429,
+                    message="OpenRouter credit balance is $0.00 and daily `:free` quota is exhausted.",
+                    error_type="rate_limit_error",
+                    code="free_daily_quota_exhausted",
+                )
+            if acquire_pacer and not await self.pacer.acquire(wait_timeout=10.0):
+                raise ORTFError(
+                    status_code=429,
+                    message="Local 18-RPM `:free` pacer saturated on $0 account; retry shortly.",
+                    error_type="rate_limit_error",
+                    code="free_rpm_saturated",
+                )
+            free_chain = await self._build_free_chain(tier=effective_tier, profile=profile)
+            candidates = _dedupe_preserve_order(
+                [m.id for m in free_chain] + ["openrouter/free"]
+            )
+            if self.stickiness is not None:
+                self.stickiness.pin_model(profile.session_id, candidates[0])
+            return RouteDecision(
+                provider_name="openrouter",
+                mode=mode,
+                tier=effective_tier,
+                primary_model=candidates[0],
+                fallback_models=candidates,
+                provider_preferences={},
+                max_tokens=max_tokens,
+                zdr_enforced=False,
+                estimated_cost_usd=0.0,
+            )
+
         # 1. Credit-Cliff Check
         if (
             quota.credit_remaining is not None

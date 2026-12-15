@@ -76,6 +76,9 @@ async def test_proxy_models_auth_completion_cache_and_stats(
                 json={"data": {"limit_remaining": 10.0, "free_model_daily_requests": {"remaining": 45, "limit": 50}}},
             )
         )
+        mock_router.get("https://openrouter.ai/api/v1/credits").mock(
+            return_value=httpx.Response(200, json={"data": {"total_credits": 10.0, "total_usage": 0.0}})
+        )
         def inspect_and_reply(request: httpx.Request) -> httpx.Response:
             sent = json.loads(request.content.decode("utf-8"))
             # OpenRouter rejects combining meta-routers (`openrouter/free`) with other models in `models`
@@ -183,6 +186,9 @@ async def test_proxy_pii_redaction_rehydration_and_block(db: DatabaseManager) ->
         mock_router.get("https://openrouter.ai/api/v1/key").mock(
             return_value=httpx.Response(200, json={"data": {"limit_remaining": 10.0}})
         )
+        mock_router.get("https://openrouter.ai/api/v1/credits").mock(
+            return_value=httpx.Response(200, json={"data": {"total_credits": 10.0, "total_usage": 0.0}})
+        )
 
         def echo_redacted(request: httpx.Request) -> httpx.Response:
             body = json.loads(request.content.decode("utf-8"))
@@ -284,6 +290,9 @@ async def test_proxy_sse_streaming_and_pre_first_token_502_failover(
                 200,
                 json={"data": {"limit_remaining": 0.0, "free_model_daily_requests": {"remaining": 40, "limit": 50}}},
             )
+        )
+        mock_router.get("https://openrouter.ai/api/v1/credits").mock(
+            return_value=httpx.Response(200, json={"data": {"total_credits": 0.0, "total_usage": 0.0}})
         )
         mock_router.post("https://openrouter.ai/api/v1/chat/completions").mock(
             side_effect=stream_side_effect
