@@ -12,7 +12,7 @@ from typing import Any
 
 import httpx
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 
 from ortf import __version__
 from ortf.adapters.openrouter import OpenRouterAdapter
@@ -26,6 +26,7 @@ from ortf.config import (
     load_config,
     load_providers_config,
 )
+from ortf.dashboard import DASHBOARD_HTML
 from ortf.db import DatabaseManager
 from ortf.health import CircuitBreaker, FreeRPMPacer, SessionStickiness
 from ortf.models import ORTFError, PIIAction, RoutingMode, SecurityReport
@@ -228,6 +229,11 @@ def create_app(
     async def handle_ortf_error(_request: Request, exc: ORTFError) -> JSONResponse:
         return JSONResponse(status_code=exc.status_code, content=exc.to_openai_error())
 
+    @fastapi_app.get("/", response_class=HTMLResponse)
+    @fastapi_app.get("/dashboard", response_class=HTMLResponse)
+    async def dashboard() -> HTMLResponse:
+        return HTMLResponse(content=DASHBOARD_HTML)
+
     @fastapi_app.get("/health")
     async def health() -> dict[str, str]:
         return {"status": "ok", "version": __version__}
@@ -264,6 +270,11 @@ def create_app(
     @fastapi_app.get("/v1/ortf/stats")
     async def ortf_stats(request: Request) -> dict[str, Any]:
         state: ProxyState = request.app.state.ortf
+        if state.openrouter_adapter.api_key:
+            try:
+                await state.catalog.sync_key_quota(state.openrouter_adapter.api_key)
+            except httpx.HTTPError as exc:
+                logger.debug("Stats quota refresh skipped: %s", exc)
         summary = await state.db.get_stats_summary()
         return {
             "version": __version__,

@@ -108,7 +108,12 @@ async def test_proxy_models_auth_completion_cache_and_stats(
         async with app.router.lifespan_context(app):
             transport = httpx.ASGITransport(app=app)
             async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8787") as client:
-                # /health
+                # / dashboard HTML & /health
+                dash_resp = await client.get("/")
+                assert dash_resp.status_code == 200
+                assert "OpenRouter Token Factory" in dash_resp.text
+                assert "/v1/ortf/stats" in dash_resp.text
+
                 h_resp = await client.get("/health")
                 assert h_resp.status_code == 200
                 assert h_resp.json()["status"] == "ok"
