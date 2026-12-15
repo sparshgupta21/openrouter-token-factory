@@ -89,43 +89,77 @@ class OpenRouterAdapter(ProviderAdapter):
                 body["models"] = concrete_fallbacks[:3]
         if decision.provider_preferences:
             body["provider"] = decision.provider_preferences
-        body["max_tokens"] = payload.get("max_tokens") or decision.max_tokens
+        raw_max = payload.get("max_tokens") or payload.get("max_completion_tokens")
+        body.pop("max_completion_tokens", None)
+        if raw_max is not None:
+            body["max_tokens"] = min(int(raw_max), decision.max_tokens)
+        else:
+            body["max_tokens"] = decision.max_tokens
         body["stream"] = stream
+        if stream:
+            body.setdefault("stream_options", {"include_usage": True})
         return body
+
+    @staticmethod
+    def _candidate_models(decision: RouteDecision) -> list[str]:
+        candidates = [decision.primary_model]
+        for fb in decision.fallback_models:
+            if fb not in candidates:
+                candidates.append(fb)
+        return candidates[:3]
+
+    async def chat_completion_with_failover(
+        self, payload: dict[str, Any], decision: RouteDecision
+    ) -> tuple[dict[str, Any], str]:
+        """Execute non-streaming completion with local fallback across candidate models."""
+        url = f"{self.base_url}/chat/completions"
+        last_error: ORTFError | None = None
+
+        for model_id in self._candidate_models(decision):
+            body = self._build_upstream_payload(
+                payload, decision, model_override=model_id, stream=False
+            )
+            t0 = time.monotonic()
+            try:
+                resp = await self.client.post(url, json=body, headers=self._headers())
+            except httpx.HTTPError as exc:
+                if self.circuit_breaker is not None:
+                    await self.circuit_breaker.record_failure(model_id)
+                last_error = ORTFError(
+                    status_code=502,
+                    message=f"Upstream OpenRouter connection error on '{model_id}': {exc}",
+                    error_type="upstream_error",
+                    code="upstream_connection_error",
+                )
+                continue
+
+            elapsed_ms = (time.monotonic() - t0) * 1000.0
+            if resp.status_code >= 400:
+                if self.circuit_breaker is not None and resp.status_code in RETRYABLE_STATUS_CODES:
+                    await self.circuit_breaker.record_failure(model_id)
+                err = ORTFError(
+                    status_code=resp.status_code,
+                    message=f"Upstream OpenRouter error ({resp.status_code}): {resp.text[:300]}",
+                    error_type="upstream_error",
+                    code="upstream_http_error",
+                )
+                if resp.status_code not in RETRYABLE_STATUS_CODES:
+                    raise err
+                last_error = err
+                continue
+
+            if self.circuit_breaker is not None:
+                await self.circuit_breaker.record_success(model_id, elapsed_ms)
+            return resp.json(), model_id
+
+        assert last_error is not None
+        raise last_error
 
     async def chat_completion(
         self, payload: dict[str, Any], decision: RouteDecision
     ) -> dict[str, Any]:
-        url = f"{self.base_url}/chat/completions"
-        body = self._build_upstream_payload(payload, decision, stream=False)
-        t0 = time.monotonic()
-
-        try:
-            resp = await self.client.post(url, json=body, headers=self._headers())
-        except httpx.HTTPError as exc:
-            if self.circuit_breaker is not None:
-                await self.circuit_breaker.record_failure(decision.primary_model)
-            raise ORTFError(
-                status_code=502,
-                message=f"Upstream OpenRouter connection error: {exc}",
-                error_type="upstream_error",
-                code="upstream_connection_error",
-            ) from exc
-
-        elapsed_ms = (time.monotonic() - t0) * 1000.0
-        if resp.status_code >= 400:
-            if self.circuit_breaker is not None and resp.status_code in RETRYABLE_STATUS_CODES:
-                await self.circuit_breaker.record_failure(decision.primary_model)
-            raise ORTFError(
-                status_code=resp.status_code,
-                message=f"Upstream OpenRouter error ({resp.status_code}): {resp.text[:300]}",
-                error_type="upstream_error",
-                code="upstream_http_error",
-            )
-
-        if self.circuit_breaker is not None:
-            await self.circuit_breaker.record_success(decision.primary_model, elapsed_ms)
-        return resp.json()
+        resp_json, _ = await self.chat_completion_with_failover(payload, decision)
+        return resp_json
 
     async def _try_open_stream(
         self,
@@ -197,13 +231,8 @@ class OpenRouterAdapter(ProviderAdapter):
     async def open_stream_with_failover(
         self, payload: dict[str, Any], decision: RouteDecision
     ) -> tuple[str, bytes, AsyncIterator[bytes]]:
-        """Open SSE stream with pre-first-token failover to the next distinct fallback model."""
-        candidates = [decision.primary_model]
-        for fb in decision.fallback_models:
-            if fb not in candidates:
-                candidates.append(fb)
-        # Attempt primary + first distinct fallback (per Section 6.9)
-        attempt_models = candidates[:2]
+        """Open SSE stream with pre-first-token failover across candidate fallback models."""
+        attempt_models = self._candidate_models(decision)
 
         last_error: ORTFError | None = None
         for model_id in attempt_models:

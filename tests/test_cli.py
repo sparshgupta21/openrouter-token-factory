@@ -43,6 +43,11 @@ def test_cli_init_with_api_key_flag(
     assert "OpenRouter Key Verified" in res.stdout
     assert "ortf_local_" in res.stdout
     assert (ortf_home / "config.yaml").exists()
+    assert (ortf_home / "providers.yaml").exists()
+
+    res_status = runner.invoke(app, ["service", "status"])
+    assert res_status.exit_code == 0
+    assert "Auto-start installed:" in res_status.stdout
 
 
 def test_cli_help_simulate_token_and_setup(ortf_home: Path) -> None:

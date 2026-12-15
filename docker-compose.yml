@@ -7,6 +7,7 @@ services:
     environment:
       - ORTF_HOME=/data/.ortf
       - ORTF_USE_FILE_VAULT=1
+      - ORTF_ALLOWED_CLIENT_HOSTS=*
       - ORTF_MASTER_PASSPHRASE=${ORTF_MASTER_PASSPHRASE:-change-me-in-production}
       - OPENROUTER_API_KEY=${OPENROUTER_API_KEY:-}
     volumes:

@@ -60,7 +60,7 @@ chmod +x scripts/launch.sh
 ./scripts/launch.sh --setup-vscode
 ```
 
-*(Optional background auto-start on login: run `ortf service install` inside `.venv`.)*
+*(Optional background auto-start on login: run `ortf service install`, check with `ortf service status`, or stop with `ortf service stop`. Requires `git >= 2.40` when cloning because this repo uses SHA-256 object hashes.)*
 
 ---
 

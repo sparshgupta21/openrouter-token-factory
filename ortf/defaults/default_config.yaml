@@ -1,0 +1,63 @@
+server:
+  host: "127.0.0.1"
+  port: 8787
+  request_timeout_seconds: 90.0
+  stream_first_token_timeout_seconds: 12.0
+
+routing:
+  default_mode: "auto" # Options: auto, free-only, paid, secure-zdr, fast
+  credit_cliff_usd: 1.00
+  free_quota_reserve_buffer: 3
+  free_rpm_limit: 18 # Stays safely below OpenRouter's 20 RPM limit on :free models
+  prefer_free_for_code_in_auto: false
+  flagship_baseline_prompt_per_1m: 3.00 # Used to calculate savings vs. flagship baseline
+  flagship_baseline_completion_per_1m: 15.00
+  default_max_tokens_by_tier:
+    nano: 800
+    light: 1500
+    workhorse: 4096
+    frontier: 8192
+
+health:
+  catalog_sync_interval_seconds: 600
+  key_sync_interval_seconds: 60
+  endpoint_cache_ttl_seconds: 180
+  min_uptime_last_30m: 98.0
+  circuit_breaker_failure_threshold: 3
+  circuit_breaker_window_seconds: 300
+  circuit_breaker_quarantine_seconds: 600
+  session_stickiness_ttl_seconds: 600
+  sla_profiles:
+    interactive:
+      preferred_max_latency_p90: 1.5
+      preferred_min_throughput_p50: 45.0
+    agentic:
+      preferred_max_latency_p90: 2.5
+      preferred_min_throughput_p50: 35.0
+    batch:
+      preferred_max_latency_p90: null
+      preferred_min_throughput_p50: null
+
+security:
+  default_pii_action: "auto_upgrade_zdr" # Options: auto_upgrade_zdr, redact_local, block
+  scan_prompt_injections: true
+  scan_markdown_exfiltration_beacons: true
+  max_single_request_usd: 0.50
+  allowed_client_hosts:
+    - "127.0.0.1"
+    - "::1"
+    - "localhost"
+
+compression:
+  enabled: true
+  collapse_whitespace: true
+  deduplicate_system_prompts: true
+  max_history_messages: 24
+  preserve_initial_user_messages: 2
+
+cache:
+  enabled: true
+  ttl_seconds: 3600
+  max_temperature_for_cache: 0.2
+  jaccard_similarity_threshold: 0.94
+  max_entries: 5000

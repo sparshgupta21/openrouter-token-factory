@@ -1,0 +1,30 @@
+primary_provider: "openrouter"
+
+providers:
+  openrouter:
+    type: "openrouter"
+    enabled: true
+    base_url: "https://openrouter.ai/api/v1"
+    referer: "https://github.com/sparshgupta21/openrouter-token-factory"
+    app_title: "OpenRouter Token Factory"
+
+  # Optional secondary providers (disabled by default; enable for local private fallback or extra capacity)
+  ollama_local:
+    type: "openai_compat"
+    enabled: false
+    base_url: "http://127.0.0.1:11434/v1"
+    api_key_env: ""
+    default_model: "qwen2.5-coder:7b"
+    tier_mapping:
+      nano: "qwen2.5-coder:7b"
+      light: "qwen2.5-coder:7b"
+    is_private_local: true
+
+  groq:
+    type: "openai_compat"
+    enabled: false
+    base_url: "https://api.groq.com/openai/v1"
+    api_key_env: "GROQ_API_KEY"
+    tier_mapping:
+      nano: "llama-3.1-8b-instant"
+      light: "llama-3.1-8b-instant"

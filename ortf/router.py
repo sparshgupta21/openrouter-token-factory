@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from ortf.catalog import CatalogService
-from ortf.config import ORTFConfig
+from ortf.config import ORTFConfig, ProviderEntryConfig, ProvidersConfig
 from ortf.health import (
     CircuitBreaker,
     FreeRPMPacer,
@@ -116,12 +116,57 @@ class RoutingEngine:
         pacer: FreeRPMPacer,
         circuit_breaker: CircuitBreaker | None = None,
         stickiness: SessionStickiness | None = None,
+        providers_config: ProvidersConfig | None = None,
+        has_openrouter_key: bool = True,
     ) -> None:
         self.config = config
         self.catalog = catalog
         self.pacer = pacer
         self.circuit_breaker = circuit_breaker
         self.stickiness = stickiness
+        self.providers_config = providers_config
+        self.has_openrouter_key = has_openrouter_key
+
+    def _select_secondary_provider(self) -> tuple[str, ProviderEntryConfig] | None:
+        if self.providers_config is None:
+            return None
+        primary = self.providers_config.primary_provider
+        if primary != "openrouter":
+            entry = self.providers_config.providers.get(primary)
+            if entry and entry.enabled and entry.type == "openai_compat":
+                return primary, entry
+        for name, entry in self.providers_config.providers.items():
+            if entry.enabled and entry.type == "openai_compat":
+                return name, entry
+        return None
+
+    def _clamp_max_tokens(
+        self,
+        model_id: str,
+        profile: ProfileResult,
+        max_tokens: int,
+    ) -> int:
+        base_id = model_id.split(":floor", 1)[0]
+        info = self.catalog.models_by_id.get(model_id) or self.catalog.models_by_id.get(base_id)
+        if info is None or info.context_length <= 0:
+            return max_tokens
+        available = info.context_length - profile.estimated_input_tokens - 64
+        if available >= 64:
+            return min(max_tokens, available)
+        return max_tokens
+
+    def _finalize_decision(
+        self,
+        *,
+        decision: RouteDecision,
+        profile: ProfileResult,
+    ) -> RouteDecision:
+        decision.max_tokens = self._clamp_max_tokens(
+            decision.primary_model, profile, decision.max_tokens
+        )
+        if self.stickiness is not None:
+            self.stickiness.pin_model(profile.session_id, decision.primary_model)
+        return decision
 
     def resolve_mode(
         self,
@@ -294,6 +339,39 @@ class RoutingEngine:
             effective_tier.value, 1500
         )
 
+        # Route to enabled secondary OpenAI-compatible provider (e.g. Ollama / Groq)
+        # when configured as primary_provider or when OpenRouter key is absent.
+        use_secondary = (
+            self.providers_config is not None
+            and (
+                self.providers_config.primary_provider != "openrouter"
+                or not self.has_openrouter_key
+            )
+        )
+        if use_secondary:
+            sec = self._select_secondary_provider()
+            if sec is not None:
+                sec_name, sec_cfg = sec
+                sec_model = (
+                    sec_cfg.tier_mapping.get(effective_tier.value)
+                    or sec_cfg.default_model
+                    or (requested_model or "default")
+                )
+                return self._finalize_decision(
+                    decision=RouteDecision(
+                        provider_name=sec_name,
+                        mode=mode,
+                        tier=effective_tier,
+                        primary_model=sec_model,
+                        fallback_models=[sec_model],
+                        provider_preferences={},
+                        max_tokens=max_tokens,
+                        zdr_enforced=sec_cfg.is_private_local,
+                        estimated_cost_usd=0.0,
+                    ),
+                    profile=profile,
+                )
+
         # MODE: free-only
         if mode == RoutingMode.FREE_ONLY:
             if quota.free_daily_remaining <= 0:
@@ -318,18 +396,19 @@ class RoutingEngine:
                 [m.id for m in free_chain] + ["openrouter/free"]
             )
             primary = candidate_ids[0]
-            if self.stickiness is not None:
-                self.stickiness.pin_model(profile.session_id, primary)
-            return RouteDecision(
-                provider_name="openrouter",
-                mode=mode,
-                tier=effective_tier,
-                primary_model=primary,
-                fallback_models=candidate_ids,
-                provider_preferences={},
-                max_tokens=max_tokens,
-                zdr_enforced=False,
-                estimated_cost_usd=0.0,
+            return self._finalize_decision(
+                decision=RouteDecision(
+                    provider_name="openrouter",
+                    mode=mode,
+                    tier=effective_tier,
+                    primary_model=primary,
+                    fallback_models=candidate_ids,
+                    provider_preferences={},
+                    max_tokens=max_tokens,
+                    zdr_enforced=False,
+                    estimated_cost_usd=0.0,
+                ),
+                profile=profile,
             )
 
         # MODE: secure-zdr
@@ -340,20 +419,21 @@ class RoutingEngine:
             )
             prefs = {"zdr": True, "data_collection": "deny", "sort": "price"}
             primary_info = paid[0] if paid else None
-            if self.stickiness is not None:
-                self.stickiness.pin_model(profile.session_id, candidates[0])
-            return RouteDecision(
-                provider_name="openrouter",
-                mode=mode,
-                tier=effective_tier,
-                primary_model=candidates[0],
-                fallback_models=candidates,
-                provider_preferences=prefs,
-                max_tokens=max_tokens,
-                zdr_enforced=True,
-                estimated_cost_usd=self._estimate_cost_usd(
-                    primary_info, profile.estimated_input_tokens, max_tokens
+            return self._finalize_decision(
+                decision=RouteDecision(
+                    provider_name="openrouter",
+                    mode=mode,
+                    tier=effective_tier,
+                    primary_model=candidates[0],
+                    fallback_models=candidates,
+                    provider_preferences=prefs,
+                    max_tokens=max_tokens,
+                    zdr_enforced=True,
+                    estimated_cost_usd=self._estimate_cost_usd(
+                        primary_info, profile.estimated_input_tokens, max_tokens
+                    ),
                 ),
+                profile=profile,
             )
 
         # MODE: fast
@@ -388,20 +468,21 @@ class RoutingEngine:
                 "preferred_max_latency": {"p90": 1.2},
                 "preferred_min_throughput": {"p50": 60},
             }
-            if self.stickiness is not None:
-                self.stickiness.pin_model(profile.session_id, candidates[0])
-            return RouteDecision(
-                provider_name="openrouter",
-                mode=mode,
-                tier=effective_tier,
-                primary_model=candidates[0],
-                fallback_models=candidates,
-                provider_preferences=prefs,
-                max_tokens=max_tokens,
-                zdr_enforced=False,
-                estimated_cost_usd=self._estimate_cost_usd(
-                    primary_info, profile.estimated_input_tokens, max_tokens
+            return self._finalize_decision(
+                decision=RouteDecision(
+                    provider_name="openrouter",
+                    mode=mode,
+                    tier=effective_tier,
+                    primary_model=candidates[0],
+                    fallback_models=candidates,
+                    provider_preferences=prefs,
+                    max_tokens=max_tokens,
+                    zdr_enforced=False,
+                    estimated_cost_usd=self._estimate_cost_usd(
+                        primary_info, profile.estimated_input_tokens, max_tokens
+                    ),
                 ),
+                profile=profile,
             )
 
         # MODE: paid
@@ -415,20 +496,21 @@ class RoutingEngine:
                 prefs["zdr"] = True
                 prefs["data_collection"] = "deny"
             primary_info = paid[0] if paid else None
-            if self.stickiness is not None:
-                self.stickiness.pin_model(profile.session_id, candidates[0])
-            return RouteDecision(
-                provider_name="openrouter",
-                mode=mode,
-                tier=effective_tier,
-                primary_model=candidates[0],
-                fallback_models=candidates,
-                provider_preferences=prefs,
-                max_tokens=max_tokens,
-                zdr_enforced=security_report.requires_zdr,
-                estimated_cost_usd=self._estimate_cost_usd(
-                    primary_info, profile.estimated_input_tokens, max_tokens
+            return self._finalize_decision(
+                decision=RouteDecision(
+                    provider_name="openrouter",
+                    mode=mode,
+                    tier=effective_tier,
+                    primary_model=candidates[0],
+                    fallback_models=candidates,
+                    provider_preferences=prefs,
+                    max_tokens=max_tokens,
+                    zdr_enforced=security_report.requires_zdr,
+                    estimated_cost_usd=self._estimate_cost_usd(
+                        primary_info, profile.estimated_input_tokens, max_tokens
+                    ),
                 ),
+                profile=profile,
             )
 
         # MODE: auto (default)
@@ -456,18 +538,19 @@ class RoutingEngine:
             candidates = _dedupe_preserve_order(
                 [m.id for m in free_chain] + ["openrouter/free"]
             )
-            if self.stickiness is not None:
-                self.stickiness.pin_model(profile.session_id, candidates[0])
-            return RouteDecision(
-                provider_name="openrouter",
-                mode=mode,
-                tier=effective_tier,
-                primary_model=candidates[0],
-                fallback_models=candidates,
-                provider_preferences={},
-                max_tokens=max_tokens,
-                zdr_enforced=False,
-                estimated_cost_usd=0.0,
+            return self._finalize_decision(
+                decision=RouteDecision(
+                    provider_name="openrouter",
+                    mode=mode,
+                    tier=effective_tier,
+                    primary_model=candidates[0],
+                    fallback_models=candidates,
+                    provider_preferences={},
+                    max_tokens=max_tokens,
+                    zdr_enforced=False,
+                    estimated_cost_usd=0.0,
+                ),
+                profile=profile,
             )
 
         # 1. Credit-Cliff Check
@@ -489,20 +572,21 @@ class RoutingEngine:
             )
             prefs = {"zdr": True, "data_collection": "deny", "sort": "price"}
             primary_info = paid[0] if paid else None
-            if self.stickiness is not None:
-                self.stickiness.pin_model(profile.session_id, candidates[0])
-            return RouteDecision(
-                provider_name="openrouter",
-                mode=mode,
-                tier=effective_tier,
-                primary_model=candidates[0],
-                fallback_models=candidates,
-                provider_preferences=prefs,
-                max_tokens=max_tokens,
-                zdr_enforced=True,
-                estimated_cost_usd=self._estimate_cost_usd(
-                    primary_info, profile.estimated_input_tokens, max_tokens
+            return self._finalize_decision(
+                decision=RouteDecision(
+                    provider_name="openrouter",
+                    mode=mode,
+                    tier=effective_tier,
+                    primary_model=candidates[0],
+                    fallback_models=candidates,
+                    provider_preferences=prefs,
+                    max_tokens=max_tokens,
+                    zdr_enforced=True,
+                    estimated_cost_usd=self._estimate_cost_usd(
+                        primary_info, profile.estimated_input_tokens, max_tokens
+                    ),
                 ),
+                profile=profile,
             )
 
         paid = await self._build_paid_candidates(tier=effective_tier, profile=profile)
@@ -524,18 +608,19 @@ class RoutingEngine:
                     candidates = _dedupe_preserve_order(
                         [free_chain[0].id, "openrouter/free", cheapest_paid_floor]
                     )
-                    if self.stickiness is not None:
-                        self.stickiness.pin_model(profile.session_id, candidates[0])
-                    return RouteDecision(
-                        provider_name="openrouter",
-                        mode=mode,
-                        tier=effective_tier,
-                        primary_model=candidates[0],
-                        fallback_models=candidates,
-                        provider_preferences={},
-                        max_tokens=max_tokens,
-                        zdr_enforced=False,
-                        estimated_cost_usd=0.0,
+                    return self._finalize_decision(
+                        decision=RouteDecision(
+                            provider_name="openrouter",
+                            mode=mode,
+                            tier=effective_tier,
+                            primary_model=candidates[0],
+                            fallback_models=candidates,
+                            provider_preferences={},
+                            max_tokens=max_tokens,
+                            zdr_enforced=False,
+                            estimated_cost_usd=0.0,
+                        ),
+                        profile=profile,
                     )
 
         # 4. Paid `:floor` Path
@@ -544,18 +629,19 @@ class RoutingEngine:
         )
         prefs = {"sort": "price", **self._sla_provider_prefs(profile)}
         primary_info = paid[0] if paid else None
-        if self.stickiness is not None:
-            self.stickiness.pin_model(profile.session_id, candidates[0])
-        return RouteDecision(
-            provider_name="openrouter",
-            mode=mode,
-            tier=effective_tier,
-            primary_model=candidates[0],
-            fallback_models=candidates,
-            provider_preferences=prefs,
-            max_tokens=max_tokens,
-            zdr_enforced=False,
-            estimated_cost_usd=self._estimate_cost_usd(
-                primary_info, profile.estimated_input_tokens, max_tokens
+        return self._finalize_decision(
+            decision=RouteDecision(
+                provider_name="openrouter",
+                mode=mode,
+                tier=effective_tier,
+                primary_model=candidates[0],
+                fallback_models=candidates,
+                provider_preferences=prefs,
+                max_tokens=max_tokens,
+                zdr_enforced=False,
+                estimated_cost_usd=self._estimate_cost_usd(
+                    primary_info, profile.estimated_input_tokens, max_tokens
+                ),
             ),
+            profile=profile,
         )

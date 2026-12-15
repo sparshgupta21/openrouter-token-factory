@@ -245,3 +245,36 @@ async def test_auto_mode_zero_balance_routes_all_tiers_to_free() -> None:
     assert decision.primary_model == "vendor/thinker-200b:free"
     assert decision.estimated_cost_usd == 0.0
     assert all(not m.endswith(":floor") for m in decision.fallback_models)
+
+
+@pytest.mark.asyncio
+async def test_router_clamps_max_tokens_to_model_context() -> None:
+    cfg = ORTFConfig()
+    cat = CatalogService()
+    cat.load_models_payload(
+        [
+            {
+                "id": "vendor/compact-7b:free",
+                "name": "Compact 7B",
+                "context_length": 4096,
+                "pricing": {"prompt": "0", "completion": "0"},
+                "supported_parameters": ["temperature"],
+            }
+        ]
+    )
+    engine = RoutingEngine(config=cfg, catalog=cat, pacer=FreeRPMPacer(18))
+    profile = ProfileResult(
+        tier=ComplexityTier.WORKHORSE,
+        sla=SLAProfile.INTERACTIVE,
+        min_context_tokens=2048,
+        session_id="sess_clamp",
+        estimated_input_tokens=3000,
+    )
+    decision = await engine.route(
+        profile=profile,
+        security_report=SecurityReport(),
+        quota=KeyQuotaState(credit_remaining=0.0, free_daily_remaining=20),
+        requested_model="ortf/free-only",
+        requested_max_tokens=4096,
+    )
+    assert decision.max_tokens <= 4096 - 3000 - 64

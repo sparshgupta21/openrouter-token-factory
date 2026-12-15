@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.resources
 import os
 from pathlib import Path
 from typing import Any
@@ -137,10 +138,22 @@ def _read_yaml_dict(path: Path) -> dict[str, Any]:
     return raw if isinstance(raw, dict) else {}
 
 
+def _read_bundled_yaml_dict(filename: str) -> dict[str, Any]:
+    """Read a bundled YAML file from `ortf.defaults`, falling back to `config/` in source checkouts."""
+    try:
+        resource = importlib.resources.files("ortf.defaults").joinpath(filename)
+        if resource.is_file():
+            raw = yaml.safe_load(resource.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                return raw
+    except (ModuleNotFoundError, FileNotFoundError, OSError):
+        pass
+    return _read_yaml_dict(_repo_config_dir() / filename)
+
+
 def load_config(config_path: Path | None = None) -> ORTFConfig:
     """Load configuration from `~/.ortf/config.yaml` merged over bundled defaults."""
-    default_path = _repo_config_dir() / "default_config.yaml"
-    data = _read_yaml_dict(default_path)
+    data = _read_bundled_yaml_dict("default_config.yaml")
 
     user_path = config_path
     if user_path is None:
@@ -157,6 +170,13 @@ def load_config(config_path: Path | None = None) -> ORTFConfig:
         data.setdefault("server", {})["port"] = int(os.environ["ORTF_PORT"])
     if os.environ.get("ORTF_DEFAULT_MODE"):
         data.setdefault("routing", {})["default_mode"] = os.environ["ORTF_DEFAULT_MODE"]
+    if os.environ.get("ORTF_ALLOWED_CLIENT_HOSTS"):
+        hosts = [
+            h.strip()
+            for h in os.environ["ORTF_ALLOWED_CLIENT_HOSTS"].split(",")
+            if h.strip()
+        ]
+        data.setdefault("security", {})["allowed_client_hosts"] = hosts
 
     return ORTFConfig.model_validate(data)
 
@@ -176,11 +196,27 @@ def save_user_config(config: ORTFConfig, config_path: Path | None = None) -> Pat
 
 def load_providers_config(providers_path: Path | None = None) -> ProvidersConfig:
     """Load provider configuration from `~/.ortf/providers.yaml` over bundled defaults."""
-    default_path = _repo_config_dir() / "providers.yaml"
-    data = _read_yaml_dict(default_path)
+    data = _read_bundled_yaml_dict("providers.yaml")
 
     user_path = providers_path or (get_ortf_home() / "providers.yaml")
     if user_path.exists():
         data = _deep_merge(data, _read_yaml_dict(user_path))
 
     return ProvidersConfig.model_validate(data)
+
+
+def ensure_user_providers_file(providers_path: Path | None = None) -> Path:
+    """Ensure `~/.ortf/providers.yaml` exists by copying bundled defaults if missing."""
+    target = providers_path or (get_ortf_home() / "providers.yaml")
+    if not target.exists():
+        target.parent.mkdir(parents=True, exist_ok=True)
+        defaults = load_providers_config(target)
+        target.write_text(
+            yaml.safe_dump(
+                defaults.model_dump(mode="json"),
+                sort_keys=False,
+                default_flow_style=False,
+            ),
+            encoding="utf-8",
+        )
+    return target

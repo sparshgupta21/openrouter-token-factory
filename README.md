@@ -44,6 +44,7 @@ A local-first, OpenAI-compatible LLM routing proxy, CLI, and Python SDK engineer
 ## Quickstart & Automated Launch
 
 > **New to `ortf`?** Read the full **[User & Launch Guide](docs/USER_GUIDE.md)** for a breakdown of benefits, GitHub Codespaces 1-click browser launch, and automated VS Code setup.
+> **Prerequisite:** This repository uses Git's SHA-256 object format (`git >= 2.40` required to clone).
 
 ### 1. One-Command Automated Launch (Recommended)
 - **Windows (PowerShell):**

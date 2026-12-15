@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -15,6 +16,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 
 from ortf import __version__
+from ortf.adapters.openai_compat import OpenAICompatAdapter
 from ortf.adapters.openrouter import OpenRouterAdapter
 from ortf.cache import PromptCache
 from ortf.catalog import CatalogService
@@ -57,6 +59,7 @@ class ProxyState:
     profiler: IntentProfiler
     router: RoutingEngine
     openrouter_adapter: OpenRouterAdapter
+    secondary_adapters: dict[str, OpenAICompatAdapter]
 
 
 def _compute_baseline_cost(
@@ -107,29 +110,80 @@ def _rehydrate_completion_payload(
     return response_payload
 
 
-def _rehydrate_sse_chunk(chunk: bytes, redaction_map: dict[str, str]) -> bytes:
-    if not redaction_map:
-        return chunk
-    text = chunk.decode("utf-8", errors="replace")
-    if not text.startswith("data:"):
-        return chunk
-    payload_str = text[5:].strip()
-    if not payload_str or payload_str == "[DONE]":
-        return chunk
-    try:
-        obj = json.loads(payload_str)
-    except json.JSONDecodeError:
-        return chunk
+_PARTIAL_PLACEHOLDER_RE = re.compile(r"\[(?:O(?:R(?:T(?:F(?:_(?:S(?:E(?:C(?:_\d*)?)?)?)?)?)?)?)?)?$")
 
-    changed = False
-    for choice in obj.get("choices") or []:
-        delta = choice.get("delta")
-        if isinstance(delta, dict) and isinstance(delta.get("content"), str):
-            delta["content"] = rehydrate_text(delta["content"], redaction_map)
-            changed = True
-    if not changed:
-        return chunk
-    return f"data: {json.dumps(obj)}\n\n".encode()
+
+class _SSERehydrator:
+    """Tracks SSE usage/tokens and re-hydrates redacted placeholders even across chunk splits."""
+
+    def __init__(self, redaction_map: dict[str, str]) -> None:
+        self.redaction_map = redaction_map
+        self._pending = ""
+        self.accumulated_text_parts: list[str] = []
+        self.prompt_tokens: int | None = None
+        self.completion_tokens: int | None = None
+
+    def _rehydrate_buffered(self, text: str, *, flush: bool = False) -> str:
+        if not self.redaction_map:
+            return text
+        combined = self._pending + text
+        self._pending = ""
+        if not flush:
+            m = _PARTIAL_PLACEHOLDER_RE.search(combined)
+            if m:
+                self._pending = m.group(0)
+                combined = combined[: m.start()]
+        return rehydrate_text(combined, self.redaction_map)
+
+    def process_chunk(self, chunk: bytes) -> bytes:
+        text = chunk.decode("utf-8", errors="replace")
+        if not text.startswith("data:"):
+            return chunk
+        payload_str = text[5:].strip()
+        if not payload_str or payload_str == "[DONE]":
+            return chunk
+        try:
+            obj = json.loads(payload_str)
+        except json.JSONDecodeError:
+            return chunk
+
+        usage = obj.get("usage")
+        if isinstance(usage, dict):
+            if usage.get("prompt_tokens") is not None:
+                self.prompt_tokens = int(usage["prompt_tokens"])
+            if usage.get("completion_tokens") is not None:
+                self.completion_tokens = int(usage["completion_tokens"])
+
+        changed = False
+        for choice in obj.get("choices") or []:
+            delta = choice.get("delta")
+            if not isinstance(delta, dict):
+                continue
+            if isinstance(delta.get("content"), str):
+                self.accumulated_text_parts.append(delta["content"])
+                if self.redaction_map:
+                    delta["content"] = self._rehydrate_buffered(delta["content"])
+                    changed = True
+            for tc in delta.get("tool_calls") or []:
+                fn = tc.get("function") if isinstance(tc, dict) else None
+                if isinstance(fn, dict) and isinstance(fn.get("arguments"), str):
+                    self.accumulated_text_parts.append(fn["arguments"])
+                    if self.redaction_map:
+                        fn["arguments"] = rehydrate_text(fn["arguments"], self.redaction_map)
+                        changed = True
+
+        if not changed:
+            return chunk
+        return f"data: {json.dumps(obj)}\n\n".encode()
+
+    def flush_chunk(self) -> bytes | None:
+        if not self._pending or not self.redaction_map:
+            return None
+        restored = self._rehydrate_buffered("", flush=True)
+        if not restored:
+            return None
+        payload = {"choices": [{"index": 0, "delta": {"content": restored}}]}
+        return f"data: {json.dumps(payload)}\n\n".encode()
 
 
 def create_app(
@@ -183,6 +237,8 @@ def create_app(
             pacer=pacer,
             circuit_breaker=breaker,
             stickiness=stickiness,
+            providers_config=pcfg,
+            has_openrouter_key=bool(api_key),
         )
         adapter = OpenRouterAdapter(
             api_key=api_key,
@@ -194,6 +250,15 @@ def create_app(
             circuit_breaker=breaker,
             client=upstream_client,
         )
+        secondary_adapters: dict[str, OpenAICompatAdapter] = {
+            name: OpenAICompatAdapter(
+                entry,
+                request_timeout_seconds=cfg.server.request_timeout_seconds,
+                client=upstream_client,
+            )
+            for name, entry in pcfg.providers.items()
+            if entry.enabled and entry.type == "openai_compat"
+        }
 
         app.state.ortf = ProxyState(
             config=cfg,
@@ -209,11 +274,14 @@ def create_app(
             profiler=profiler,
             router=router,
             openrouter_adapter=adapter,
+            secondary_adapters=secondary_adapters,
         )
         try:
             yield
         finally:
             await adapter.close()
+            for sec_adapter in secondary_adapters.values():
+                await sec_adapter.close()
             if owns_cat:
                 await cat.close()
             if owns_db:
@@ -224,6 +292,28 @@ def create_app(
         version=__version__,
         lifespan=lifespan,
     )
+
+    @fastapi_app.middleware("http")
+    async def enforce_allowed_client_hosts(request: Request, call_next: Any) -> Any:
+        state: ProxyState | None = getattr(request.app.state, "ortf", None)
+        if state is not None:
+            allowed = set(state.config.security.allowed_client_hosts or [])
+            client_host = request.client.host if request.client else None
+            if (
+                allowed
+                and "*" not in allowed
+                and client_host
+                and client_host not in ("testclient",)
+                and client_host not in allowed
+            ):
+                err = ORTFError(
+                    status_code=403,
+                    message=f"Client host '{client_host}' is not in security.allowed_client_hosts.",
+                    error_type="permission_error",
+                    code="host_not_allowed",
+                )
+                return JSONResponse(status_code=403, content=err.to_openai_error())
+        return await call_next(request)
 
     @fastapi_app.exception_handler(ORTFError)
     async def handle_ortf_error(_request: Request, exc: ORTFError) -> JSONResponse:
@@ -447,13 +537,13 @@ def create_app(
                     headers["X-ORTF-Security-Warning"] = "injection_pattern_detected"
                 return JSONResponse(content=cached_resp, headers=headers)
 
-        # 7. Sync catalog & quota if needed (best-effort)
-        try:
-            await state.catalog.sync_models()
-            if state.openrouter_adapter.api_key:
+        # 7. Sync OpenRouter catalog & quota when OpenRouter is configured (best-effort)
+        if state.openrouter_adapter.api_key and state.providers_config.primary_provider == "openrouter":
+            try:
+                await state.catalog.sync_models()
                 await state.catalog.sync_key_quota(state.openrouter_adapter.api_key)
-        except httpx.HTTPError as exc:
-            logger.debug("Background catalog/quota refresh failed: %s", exc)
+            except httpx.HTTPError as exc:
+                logger.debug("Background catalog/quota refresh failed: %s", exc)
 
         # 8. Compute RouteDecision
         decision = await state.router.route(
@@ -480,13 +570,113 @@ def create_app(
                 code="max_single_request_exceeded",
             )
 
-        # 9. Dispatch upstream
+        # 9. Dispatch upstream (supporting secondary adapters & 402 -> :free fallback in auto mode)
+        async def _dispatch_stream(
+            active_payload: dict[str, Any], active_decision: Any
+        ) -> tuple[str, bytes, AsyncIterator[bytes]]:
+            if active_decision.provider_name != "openrouter":
+                sec_adapter = state.secondary_adapters[active_decision.provider_name]
+                raw_iter = sec_adapter.chat_completion_stream(active_payload, active_decision)
+                first = await raw_iter.__anext__()
+                return active_decision.primary_model, first, raw_iter
+            return await state.openrouter_adapter.open_stream_with_failover(
+                active_payload, active_decision
+            )
+
+        async def _dispatch_non_stream(
+            active_payload: dict[str, Any], active_decision: Any
+        ) -> tuple[dict[str, Any], str]:
+            if active_decision.provider_name != "openrouter":
+                sec_adapter = state.secondary_adapters[active_decision.provider_name]
+                resp_json = await sec_adapter.chat_completion(active_payload, active_decision)
+                return resp_json, active_decision.primary_model
+            return await state.openrouter_adapter.chat_completion_with_failover(
+                active_payload, active_decision
+            )
+
+        async def _fallback_to_free_on_402() -> tuple[Any, SecurityReport, list[dict[str, Any]], int]:
+            fb_sec = sec_report
+            fb_msgs = compressed_messages
+            fb_saved = tokens_saved_comp
+            if sec_report.has_sensitive_data and sec_report.requires_zdr:
+                fb_sec = state.security.scan_and_enforce(
+                    payload["messages"],
+                    header_action=PIIAction.REDACT_LOCAL.value,
+                    token_privacy=PIIAction.REDACT_LOCAL,
+                    force_redact=True,
+                )
+                fb_msgs, fb_saved = state.compressor.compress(fb_sec.sanitized_messages)
+            zero_quota = state.catalog.quota_state.model_copy(update={"credit_remaining": 0.0})
+            fb_decision = await state.router.route(
+                profile=profile,
+                security_report=fb_sec,
+                quota=zero_quota,
+                requested_model=requested_model,
+                header_mode=header_mode,
+                token_record=token_record,
+                requested_max_tokens=working_payload.get("max_tokens"),
+            )
+            return fb_decision, fb_sec, fb_msgs, fb_saved
+
         if is_stream:
-            used_model, first_chunk, rest_iter = (
-                await state.openrouter_adapter.open_stream_with_failover(
+            try:
+                used_model, first_chunk, rest_iter = await _dispatch_stream(
                     working_payload, decision
                 )
-            )
+            except ORTFError as exc:
+                if (
+                    exc.status_code == 402
+                    and mode == RoutingMode.AUTO
+                    and state.catalog.quota_state.free_daily_remaining > 0
+                ):
+                    decision, sec_report, compressed_messages, tokens_saved_comp = (
+                        await _fallback_to_free_on_402()
+                    )
+                    working_payload["messages"] = compressed_messages
+                    try:
+                        used_model, first_chunk, rest_iter = await _dispatch_stream(
+                            working_payload, decision
+                        )
+                    except ORTFError as retry_exc:
+                        state.stickiness.clear_pin(profile.session_id)
+                        await state.db.record_ledger_entry(
+                            token_id=token_record.token_id,
+                            mode=decision.mode.value,
+                            tier=decision.tier.value,
+                            selected_model=decision.primary_model,
+                            provider_name=decision.provider_name,
+                            cache_hit=False,
+                            pii_triggered=sec_report.has_sensitive_data,
+                            prompt_tokens=profile.estimated_input_tokens,
+                            completion_tokens=0,
+                            tokens_saved_compression=tokens_saved_comp,
+                            actual_cost_usd=0.0,
+                            baseline_flagship_cost_usd=0.0,
+                            latency_ms=int((time.monotonic() - t_start) * 1000),
+                            status_code=retry_exc.status_code,
+                        )
+                        raise
+                else:
+                    state.stickiness.clear_pin(profile.session_id)
+                    await state.db.record_ledger_entry(
+                        token_id=token_record.token_id,
+                        mode=decision.mode.value,
+                        tier=decision.tier.value,
+                        selected_model=decision.primary_model,
+                        provider_name=decision.provider_name,
+                        cache_hit=False,
+                        pii_triggered=sec_report.has_sensitive_data,
+                        prompt_tokens=profile.estimated_input_tokens,
+                        completion_tokens=0,
+                        tokens_saved_compression=tokens_saved_comp,
+                        actual_cost_usd=0.0,
+                        baseline_flagship_cost_usd=0.0,
+                        latency_ms=int((time.monotonic() - t_start) * 1000),
+                        status_code=exc.status_code,
+                    )
+                    raise
+
+            state.stickiness.pin_model(profile.session_id, used_model)
             headers = {
                 "X-ORTF-Mode": decision.mode.value,
                 "X-ORTF-Tier": decision.tier.value,
@@ -499,27 +689,35 @@ def create_app(
             if sec_report.has_injection_warning:
                 headers["X-ORTF-Security-Warning"] = "injection_pattern_detected"
 
-            async def event_stream() -> AsyncIterator[bytes]:
-                emitted_chars = 0
-                first_rehydrated = _rehydrate_sse_chunk(first_chunk, sec_report.redaction_map)
-                emitted_chars += len(first_rehydrated)
-                yield first_rehydrated
-                async for chunk in rest_iter:
-                    rehydrated = _rehydrate_sse_chunk(chunk, sec_report.redaction_map)
-                    emitted_chars += len(rehydrated)
-                    yield rehydrated
+            rehydrator = _SSERehydrator(sec_report.redaction_map)
 
-                est_comp_tokens = max(1, emitted_chars // 12)
+            async def event_stream() -> AsyncIterator[bytes]:
+                yield rehydrator.process_chunk(first_chunk)
+                async for chunk in rest_iter:
+                    if chunk.decode("utf-8", errors="replace").strip() == "data: [DONE]":
+                        flushed = rehydrator.flush_chunk()
+                        if flushed is not None:
+                            yield flushed
+                    yield rehydrator.process_chunk(chunk)
+
+                flushed = rehydrator.flush_chunk()
+                if flushed is not None:
+                    yield flushed
+
+                prompt_toks = rehydrator.prompt_tokens or profile.estimated_input_tokens
+                comp_toks = rehydrator.completion_tokens or max(
+                    1, count_text_tokens("".join(rehydrator.accumulated_text_parts))
+                )
                 actual_cost = _compute_actual_cost(
                     state.catalog,
                     used_model,
-                    profile.estimated_input_tokens,
-                    est_comp_tokens,
+                    prompt_toks,
+                    comp_toks,
                 )
                 baseline_cost = _compute_baseline_cost(
                     state.config,
-                    profile.estimated_input_tokens + tokens_saved_comp,
-                    est_comp_tokens,
+                    prompt_toks + tokens_saved_comp,
+                    comp_toks,
                 )
                 latency_ms = int((time.monotonic() - t_start) * 1000)
                 await state.db.record_ledger_entry(
@@ -530,8 +728,8 @@ def create_app(
                     provider_name=decision.provider_name,
                     cache_hit=False,
                     pii_triggered=sec_report.has_sensitive_data,
-                    prompt_tokens=profile.estimated_input_tokens,
-                    completion_tokens=est_comp_tokens,
+                    prompt_tokens=prompt_toks,
+                    completion_tokens=comp_toks,
                     tokens_saved_compression=tokens_saved_comp,
                     actual_cost_usd=actual_cost,
                     baseline_flagship_cost_usd=baseline_cost,
@@ -546,14 +744,67 @@ def create_app(
             )
 
         # Non-streaming completion
-        upstream_resp = await state.openrouter_adapter.chat_completion(
-            working_payload, decision
-        )
+        try:
+            upstream_resp, used_model = await _dispatch_non_stream(working_payload, decision)
+        except ORTFError as exc:
+            if (
+                exc.status_code == 402
+                and mode == RoutingMode.AUTO
+                and state.catalog.quota_state.free_daily_remaining > 0
+            ):
+                decision, sec_report, compressed_messages, tokens_saved_comp = (
+                    await _fallback_to_free_on_402()
+                )
+                working_payload["messages"] = compressed_messages
+                try:
+                    upstream_resp, used_model = await _dispatch_non_stream(
+                        working_payload, decision
+                    )
+                except ORTFError as retry_exc:
+                    state.stickiness.clear_pin(profile.session_id)
+                    await state.db.record_ledger_entry(
+                        token_id=token_record.token_id,
+                        mode=decision.mode.value,
+                        tier=decision.tier.value,
+                        selected_model=decision.primary_model,
+                        provider_name=decision.provider_name,
+                        cache_hit=False,
+                        pii_triggered=sec_report.has_sensitive_data,
+                        prompt_tokens=profile.estimated_input_tokens,
+                        completion_tokens=0,
+                        tokens_saved_compression=tokens_saved_comp,
+                        actual_cost_usd=0.0,
+                        baseline_flagship_cost_usd=0.0,
+                        latency_ms=int((time.monotonic() - t_start) * 1000),
+                        status_code=retry_exc.status_code,
+                    )
+                    raise
+            else:
+                state.stickiness.clear_pin(profile.session_id)
+                await state.db.record_ledger_entry(
+                    token_id=token_record.token_id,
+                    mode=decision.mode.value,
+                    tier=decision.tier.value,
+                    selected_model=decision.primary_model,
+                    provider_name=decision.provider_name,
+                    cache_hit=False,
+                    pii_triggered=sec_report.has_sensitive_data,
+                    prompt_tokens=profile.estimated_input_tokens,
+                    completion_tokens=0,
+                    tokens_saved_compression=tokens_saved_comp,
+                    actual_cost_usd=0.0,
+                    baseline_flagship_cost_usd=0.0,
+                    latency_ms=int((time.monotonic() - t_start) * 1000),
+                    status_code=exc.status_code,
+                )
+                raise
+
+        state.stickiness.pin_model(profile.session_id, used_model)
         upstream_resp = _rehydrate_completion_payload(
             upstream_resp, sec_report.redaction_map
         )
 
-        selected_model = str(upstream_resp.get("model") or decision.primary_model)
+        selected_model = str(upstream_resp.get("model") or used_model)
         usage = upstream_resp.get("usage") or {}
         prompt_tokens = int(usage.get("prompt_tokens") or profile.estimated_input_tokens)
         completion_tokens = int(

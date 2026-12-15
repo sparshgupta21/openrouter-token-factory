@@ -110,7 +110,7 @@ class PromptCache:
             FROM prompt_cache
             WHERE tier = ? AND expires_at > ?
             ORDER BY created_at DESC
-            LIMIT 200
+            LIMIT 1000
             """,
             (tier, now),
         ) as cur:

@@ -7,6 +7,7 @@ import json
 import os
 import platform
 import shutil
+import signal
 import sys
 import time
 from pathlib import Path
@@ -26,7 +27,13 @@ from rich.text import Text
 from ortf import __version__
 from ortf.catalog import CatalogService
 from ortf.compressor import PromptCompressor
-from ortf.config import get_ortf_home, load_config, load_providers_config, save_user_config
+from ortf.config import (
+    ensure_user_providers_file,
+    get_ortf_home,
+    load_config,
+    load_providers_config,
+    save_user_config,
+)
 from ortf.db import DatabaseManager
 from ortf.health import FreeRPMPacer
 from ortf.models import KeyQuotaState, PIIAction, RoutingMode
@@ -149,8 +156,10 @@ def init(
 
     cfg.routing.default_mode = recommended_mode
     config_path = save_user_config(cfg)
+    providers_path = ensure_user_providers_file()
     console.print(
-        f"Saved configuration to [bold]{config_path}[/bold] (default_mode=[cyan]{recommended_mode.value}[/cyan])."
+        f"Saved configuration to [bold]{config_path}[/bold] (default_mode=[cyan]{recommended_mode.value}[/cyan]) "
+        f"and providers to [bold]{providers_path}[/bold]."
     )
 
     async def _create_initial_token() -> str:
@@ -181,10 +190,20 @@ def serve(
     cfg = load_config()
     bind_host = host or cfg.server.host
     bind_port = port or cfg.server.port
+    pid_file = get_ortf_home() / "ortf.pid"
+    pid_file.parent.mkdir(parents=True, exist_ok=True)
+    pid_file.write_text(str(os.getpid()), encoding="utf-8")
     console.print(
         f"Starting OpenRouter Token Factory on [bold cyan]http://{bind_host}:{bind_port}/v1[/bold cyan]..."
     )
-    uvicorn.run("ortf.proxy:app", host=bind_host, port=bind_port, log_level="info")
+    try:
+        uvicorn.run("ortf.proxy:app", host=bind_host, port=bind_port, log_level="info")
+    finally:
+        if pid_file.exists():
+            try:
+                pid_file.unlink()
+            except OSError:
+                pass
 
 
 @token_app.command("create")
@@ -762,6 +781,49 @@ def service_uninstall() -> None:
         console.print(f"[green]Removed service definition[/green] {target}")
     else:
         console.print(f"[yellow]No service definition found at[/yellow] {target}")
+
+
+@service_app.command("status")
+def service_status() -> None:
+    """Check auto-start installation status and whether the local proxy is responding."""
+    cfg = load_config()
+    _, target = _service_target_path()
+    installed = target.exists()
+    health_url = f"http://{cfg.server.host}:{cfg.server.port}/health"
+    running = False
+    try:
+        resp = httpx.get(health_url, timeout=2.0)
+        running = resp.status_code == 200
+    except httpx.HTTPError:
+        running = False
+
+    console.print(
+        f"Auto-start installed: [{'green' if installed else 'yellow'}]{installed}[/] ({target})"
+    )
+    console.print(
+        f"Proxy reachable: [{'green' if running else 'red'}]{running}[/] ({health_url})"
+    )
+
+
+@service_app.command("stop")
+def service_stop() -> None:
+    """Stop a running `ortf serve` background process using its PID file."""
+    pid_file = get_ortf_home() / "ortf.pid"
+    if not pid_file.exists():
+        console.print("[yellow]No running `ortf serve` PID file found.[/yellow]")
+        raise typer.Exit(code=0)
+
+    try:
+        pid = int(pid_file.read_text(encoding="utf-8").strip())
+        os.kill(pid, signal.SIGTERM)
+        console.print(f"[green]Sent stop signal to `ortf serve` (PID {pid}).[/green]")
+    except (ValueError, OSError) as exc:
+        console.print(f"[yellow]Could not stop process cleanly:[/yellow] {exc}")
+    finally:
+        try:
+            pid_file.unlink()
+        except OSError:
+            pass
 
 
 if __name__ == "__main__":

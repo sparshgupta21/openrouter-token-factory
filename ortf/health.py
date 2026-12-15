@@ -167,6 +167,10 @@ class SessionStickiness:
             return
         self._pins[session_id] = (model_id, time.time() + self.ttl_seconds)
 
+    def clear_pin(self, session_id: str) -> None:
+        if session_id:
+            self._pins.pop(session_id, None)
+
 
 async def filter_healthy_models(
     candidates: list[ModelInfo],

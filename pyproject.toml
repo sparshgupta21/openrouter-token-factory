@@ -54,7 +54,7 @@ where = ["."]
 include = ["ortf*"]
 
 [tool.setuptools.package-data]
-ortf = ["../config/*.yaml"]
+"ortf.defaults" = ["*.yaml"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

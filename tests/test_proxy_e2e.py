@@ -328,3 +328,138 @@ async def test_proxy_sse_streaming_and_pre_first_token_502_failover(
                 assert "Hello " in text
                 assert "world!" in text
                 assert "[DONE]" in text
+
+
+@pytest.mark.asyncio
+async def test_proxy_host_guard_and_402_auto_fallback_and_split_sse_rehydration(
+    db: DatabaseManager,
+) -> None:
+    raw_token, _ = await create_client_token(db, name="guard-client")
+    catalog = _seeded_catalog()
+    app = create_app(
+        config=ORTFConfig(),
+        db=db,
+        catalog=catalog,
+        master_api_key="sk-or-v1-test-key",
+    )
+
+    with respx.mock(assert_all_called=False) as mock_router:
+        mock_router.route(host="127.0.0.1").pass_through()
+        mock_router.get(url__startswith="https://openrouter.ai/api/v1/models/").mock(
+            return_value=httpx.Response(200, json={"data": {"endpoints": []}})
+        )
+        mock_router.get("https://openrouter.ai/api/v1/key").mock(
+            return_value=httpx.Response(
+                200,
+                json={"data": {"limit_remaining": 5.0, "free_model_daily_requests": {"remaining": 20, "limit": 50}}},
+            )
+        )
+        mock_router.get("https://openrouter.ai/api/v1/credits").mock(
+            return_value=httpx.Response(200, json={"data": {"total_credits": 5.0, "total_usage": 0.0}})
+        )
+
+        # 1. Host guard blocks untrusted client IP
+        async with app.router.lifespan_context(app):
+            bad_transport = httpx.ASGITransport(app=app, client=("192.0.2.55", 50000))
+            async with httpx.AsyncClient(transport=bad_transport, base_url="http://127.0.0.1:8787") as bad_client:
+                blocked = await bad_client.get("/v1/ortf/stats")
+                assert blocked.status_code == 403
+                assert blocked.json()["error"]["code"] == "host_not_allowed"
+
+            # 2. Paid 402 automatically falls back to :free + split SSE placeholder rehydration
+            call_models: list[str] = []
+
+            def side_effect_402_then_split_sse(request: httpx.Request) -> httpx.Response:
+                body = json.loads(request.content.decode("utf-8"))
+                call_models.append(body["model"])
+                if not body["model"].endswith(":free"):
+                    return httpx.Response(402, text="in_flight_budget_exhausted")
+                sse = (
+                    'data: {"choices":[{"delta":{"content":"Email is [ORTF_"}}]}\n\n'
+                    'data: {"choices":[{"delta":{"content":"SEC_1] confirmed"}}]}\n\n'
+                    'data: {"choices":[],"usage":{"prompt_tokens":15,"completion_tokens":7}}\n\n'
+                    "data: [DONE]\n\n"
+                )
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "text/event-stream"},
+                    content=sse.encode("utf-8"),
+                )
+
+            mock_router.post("https://openrouter.ai/api/v1/chat/completions").mock(
+                side_effect=side_effect_402_then_split_sse
+            )
+
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8787") as client:
+                resp = await client.post(
+                    "/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {raw_token}"},
+                    json={
+                        "model": "ortf/auto",
+                        "stream": True,
+                        "messages": [{"role": "user", "content": "Send invoice to alice@example.com"}],
+                    },
+                )
+                assert resp.status_code == 200
+                assert call_models[0] == "gamma/cheap-8b:floor"
+                assert call_models[1].endswith(":free")
+                assert "alice@example.com" in resp.text
+                assert "[ORTF_SEC_1]" not in resp.text
+
+                stats = (await client.get("/v1/ortf/stats")).json()
+                assert stats["recent_requests"][0]["completion_tokens"] == 7
+
+
+@pytest.mark.asyncio
+async def test_proxy_secondary_ollama_provider_without_openrouter_key(
+    db: DatabaseManager,
+) -> None:
+    from ortf.config import ProviderEntryConfig, ProvidersConfig
+
+    raw_token, _ = await create_client_token(db, name="ollama-client")
+    pcfg = ProvidersConfig(
+        primary_provider="ollama_local",
+        providers={
+            "ollama_local": ProviderEntryConfig(
+                type="openai_compat",
+                enabled=True,
+                base_url="http://127.0.0.1:11434/v1",
+                default_model="qwen2.5-coder:7b",
+                tier_mapping={"light": "qwen2.5-coder:7b"},
+                is_private_local=True,
+            )
+        },
+    )
+    app = create_app(
+        config=ORTFConfig(),
+        providers_config=pcfg,
+        db=db,
+        catalog=CatalogService(),
+        master_api_key="",
+    )
+
+    with respx.mock(assert_all_called=False) as mock_router:
+        mock_router.route(host="127.0.0.1", port=8787).pass_through()
+        mock_router.post("http://127.0.0.1:11434/v1/chat/completions").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "id": "ollama-1",
+                    "model": "qwen2.5-coder:7b",
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "Local OK"}}],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 2},
+                },
+            )
+        )
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8787") as client:
+                resp = await client.post(
+                    "/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {raw_token}"},
+                    json={"model": "ortf/auto", "messages": [{"role": "user", "content": "Hello local"}]},
+                )
+                assert resp.status_code == 200
+                assert resp.json()["choices"][0]["message"]["content"] == "Local OK"
+                assert resp.headers["X-ORTF-Model-Selected"] == "qwen2.5-coder:7b"
