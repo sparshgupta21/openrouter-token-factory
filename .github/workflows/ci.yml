@@ -54,4 +54,6 @@ jobs:
           git checkout FETCH_HEAD
 
       - name: Validate docker-compose.yml
+        env:
+          ORTF_MASTER_PASSPHRASE: ci-config-check-only
         run: docker compose config --quiet
