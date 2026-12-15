@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
+
+import httpx
 import pytest
+import respx
 
 from ortf.catalog import CatalogService
 from ortf.config import ORTFConfig
@@ -20,7 +24,20 @@ from ortf.models import (
 from ortf.router import RoutingEngine
 
 
-def _sample_catalog() -> CatalogService:
+@pytest.fixture
+async def sample_catalog(respx_mock: respx.MockRouter) -> AsyncIterator[CatalogService]:
+    respx_mock.get(
+        host="openrouter.ai", path__regex=r"^/api/v1/models/[^/]+/[^/]+/endpoints$"
+    ).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "data": {
+                    "endpoints": [{"provider_name": "p1", "uptime_last_30m": 99.9, "status": 0}]
+                }
+            },
+        )
+    )
     catalog = CatalogService()
     catalog.load_models_payload(
         [
@@ -75,7 +92,10 @@ def _sample_catalog() -> CatalogService:
             },
         ]
     )
-    return catalog
+    try:
+        yield catalog
+    finally:
+        await catalog.close()
 
 
 def _make_profile(tier: ComplexityTier, needs_tools: bool = False) -> ProfileResult:
@@ -90,11 +110,11 @@ def _make_profile(tier: ComplexityTier, needs_tools: bool = False) -> ProfileRes
 
 
 @pytest.mark.asyncio
-async def test_auto_mode_free_harvesting_and_zdr_override() -> None:
+async def test_auto_mode_free_harvesting_and_zdr_override(sample_catalog: CatalogService) -> None:
     cfg = ORTFConfig()
     engine = RoutingEngine(
         config=cfg,
-        catalog=_sample_catalog(),
+        catalog=sample_catalog,
         pacer=FreeRPMPacer(18),
         stickiness=SessionStickiness(),
     )
@@ -126,11 +146,11 @@ async def test_auto_mode_free_harvesting_and_zdr_override() -> None:
 
 
 @pytest.mark.asyncio
-async def test_credit_cliff_downshifts_frontier_to_workhorse() -> None:
+async def test_credit_cliff_downshifts_frontier_to_workhorse(sample_catalog: CatalogService) -> None:
     cfg = ORTFConfig()
     engine = RoutingEngine(
         config=cfg,
-        catalog=_sample_catalog(),
+        catalog=sample_catalog,
         pacer=FreeRPMPacer(18),
     )
     low_quota = KeyQuotaState(credit_remaining=0.50, free_daily_remaining=0, free_daily_limit=50)
@@ -146,11 +166,11 @@ async def test_credit_cliff_downshifts_frontier_to_workhorse() -> None:
 
 
 @pytest.mark.asyncio
-async def test_free_only_paid_secure_zdr_and_fast_modes() -> None:
+async def test_free_only_paid_secure_zdr_and_fast_modes(sample_catalog: CatalogService) -> None:
     cfg = ORTFConfig()
     engine = RoutingEngine(
         config=cfg,
-        catalog=_sample_catalog(),
+        catalog=sample_catalog,
         pacer=FreeRPMPacer(18),
     )
     quota = KeyQuotaState(credit_remaining=10.0, free_daily_remaining=20, free_daily_limit=50)
@@ -227,11 +247,13 @@ async def test_free_only_paid_secure_zdr_and_fast_modes() -> None:
 
 
 @pytest.mark.asyncio
-async def test_auto_mode_zero_balance_routes_all_tiers_to_free() -> None:
+async def test_auto_mode_zero_balance_routes_all_tiers_to_free(
+    sample_catalog: CatalogService,
+) -> None:
     cfg = ORTFConfig()
     engine = RoutingEngine(
         config=cfg,
-        catalog=_sample_catalog(),
+        catalog=sample_catalog,
         pacer=FreeRPMPacer(18),
     )
     zero_quota = KeyQuotaState(credit_remaining=0.0, free_daily_remaining=47, free_daily_limit=50)
