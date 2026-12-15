@@ -27,7 +27,12 @@ def _has_stream_output(frame: dict[str, Any]) -> bool:
     for choice in frame.get("choices") or []:
         delta = choice.get("delta") if isinstance(choice, dict) else None
         if isinstance(delta, dict) and (
-            delta.get("content") or delta.get("tool_calls") or delta.get("function_call")
+            delta.get("content")
+            or delta.get("tool_calls")
+            or delta.get("function_call")
+            or delta.get("reasoning")
+            or delta.get("reasoning_content")
+            or delta.get("refusal")
         ):
             return True
     return False
@@ -128,9 +133,13 @@ class OpenRouterAdapter(ProviderAdapter):
         url = f"{self.base_url}/chat/completions"
         last_error: ORTFError | None = None
 
-        for model_id in self._candidate_models(decision):
+        attempt_models = self._candidate_models(decision)
+        for index, model_id in enumerate(attempt_models):
+            attempt = decision
+            if index > 0:
+                attempt = decision.model_copy(update={"fallback_models": attempt_models[index:]})
             body = self._build_upstream_payload(
-                payload, decision, model_override=model_id, stream=False
+                payload, attempt, model_override=model_id, stream=False
             )
             t0 = time.monotonic()
             try:
@@ -180,7 +189,7 @@ class OpenRouterAdapter(ProviderAdapter):
         decision: RouteDecision,
         model_id: str,
     ) -> tuple[bytes, AsyncGenerator[bytes, None]]:
-        """Open SSE and confirm a content or tool delta before committing the stream."""
+        """Open SSE and confirm an output delta before committing the stream."""
         url = f"{self.base_url}/chat/completions"
         body = self._build_upstream_payload(
             payload, decision, model_override=model_id, stream=True

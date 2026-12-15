@@ -82,17 +82,17 @@ def _compute_actual_cost(
     completion_tokens: int,
     usage: dict[str, Any] | None = None,
 ) -> float:
+    if isinstance(usage, dict):
+        for cost_key in ("cost", "total_cost"):
+            raw_cost = usage.get(cost_key)
+            if isinstance(raw_cost, (int, float)) and raw_cost >= 0:
+                return float(raw_cost)
     base_id = selected_model.split(":floor", 1)[0]
     info = catalog.models_by_id.get(base_id) or catalog.models_by_id.get(selected_model)
     if selected_model == "openrouter/free" or (
         info is not None and info.is_free and info.has_known_prices
     ):
         return 0.0
-    if isinstance(usage, dict):
-        for cost_key in ("cost", "total_cost"):
-            raw_cost = usage.get(cost_key)
-            if isinstance(raw_cost, (int, float)) and raw_cost >= 0:
-                return float(raw_cost)
     if info is not None and info.has_known_prices:
         return (prompt_tokens * info.prompt_price) + (completion_tokens * info.completion_price)
     # Use the flagship baseline when catalog pricing is unavailable.
@@ -132,6 +132,7 @@ class _SSERehydrator:
         self.redaction_map = redaction_map
         self._pending = ""
         self.accumulated_text_parts: list[str] = []
+        self.model: str | None = None
         self.prompt_tokens: int | None = None
         self.completion_tokens: int | None = None
         self.usage: dict[str, Any] = {}
@@ -162,6 +163,9 @@ class _SSERehydrator:
         if not isinstance(obj, dict):
             return chunk
 
+        model = obj.get("model")
+        if model:
+            self.model = str(model)
         usage = obj.get("usage")
         if isinstance(usage, dict):
             self.usage.update({key: value for key, value in usage.items() if value is not None})
@@ -400,13 +404,14 @@ def create_app(
         state: ProxyState = request.app.state.ortf
         client_host = request.client.host if request.client else None
         is_loopback = client_host in (None, "127.0.0.1", "::1", "localhost", "testclient")
-        auth_header = request.headers.get("Authorization")
         result: dict[str, Any] = {
             "version": __version__,
             "default_mode": state.config.routing.default_mode.value,
         }
-        if auth_header is not None or not is_loopback:
-            token = await authenticate_bearer_header(state.db, auth_header)
+        if not is_loopback:
+            token = await authenticate_bearer_header(
+                state.db, request.headers.get("Authorization")
+            )
             return {**result, **await state.db.get_stats_summary(token_id=token.token_id)}
 
         if state.openrouter_adapter.api_key:
@@ -780,7 +785,7 @@ def create_app(
                             actual_cost = _compute_actual_cost(
                                 state.config,
                                 state.catalog,
-                                used_model,
+                                rehydrator.model or used_model,
                                 prompt_toks,
                                 comp_toks,
                                 rehydrator.usage,
